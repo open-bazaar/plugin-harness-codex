@@ -7,6 +7,7 @@ local S = require("./server")
 
 local sessions = {}
 local sessionSpecs = {}
+local reconcilingSessions = {}
 local lastKnownWorkspace = ""
 
 local function inspect(ctx, config)
@@ -490,6 +491,14 @@ local function spawnInitializedServer(spec, timeoutMs)
   return srv
 end
 
+local function settleTurnWaiter(srv, message)
+  if srv and srv.turnWaiter ~= nil then
+    local w = srv.turnWaiter
+    srv.turnWaiter = nil
+    w:reject(P.newAppServerUnavailable(message))
+  end
+end
+
 -- 0.3 parity (contrib-codex/runtime.py:958-1120): reconcileSession verifies/reopens the
 -- Codex app-server connection via thread/read, re-attaching a matching active turn or
 -- calling thread/resume on idle/notLoaded threads.
@@ -498,12 +507,18 @@ local function reconcileSession(sessionId, input)
   local reqTurnId = P.isNonEmpty(inp.turnId) and tostring(inp.turnId) or nil
   local spec = sessionSpecs[sessionId]
   local srv = sessions[sessionId]
+  local existingSrv = srv
   sessions[sessionId] = nil
 
   local threadId = (srv and P.isNonEmpty(srv.threadId) and srv.threadId)
     or (spec and P.isNonEmpty(spec.threadId) and spec.threadId)
     or nil
   if not P.isNonEmpty(threadId) then
+    if srv then
+      pcall(function()
+        srv:close(spec and spec.shutdownTimeoutMs or nil)
+      end)
+    end
     return {
       status = "failed",
       sessionId = tostring(sessionId or ""),
@@ -513,6 +528,11 @@ local function reconcileSession(sessionId, input)
     }
   end
   if not spec then
+    if srv then
+      pcall(function()
+        srv:close()
+      end)
+    end
     return {
       status = "failed",
       sessionId = tostring(sessionId or ""),
@@ -528,28 +548,77 @@ local function reconcileSession(sessionId, input)
     timeoutMs = P.toDelayMs(rawTimeout)
   end
 
+  local rec = {
+    spec = spec,
+    srv = srv,
+    closed = false,
+  }
+  reconcilingSessions[sessionId] = rec
+
+  local function isClosed()
+    return rec.closed or sessionSpecs[sessionId] ~= spec
+  end
+
+  local function closeServer(s)
+    if s then
+      if rec.srv == s then
+        rec.srv = nil
+      end
+      pcall(function()
+        s:close(spec.shutdownTimeoutMs)
+      end)
+    end
+  end
+
+  local function finish(res)
+    if reconcilingSessions[sessionId] == rec then
+      reconcilingSessions[sessionId] = nil
+    end
+    return res
+  end
+
+  local function closedFailure()
+    closeServer(srv)
+    srv = nil
+    return finish({
+      status = "failed",
+      sessionId = tostring(sessionId or ""),
+      failureReason = "unavailable",
+      error = "Codex session was closed during reconciliation",
+      reconcile = false,
+    })
+  end
+
   for attempt = 1, 2 do
+    if isClosed() then
+      return closedFailure()
+    end
     if not srv or srv.closed or srv.exited or srv.transportError ~= nil then
       if srv then
-        pcall(function()
-          srv:close(spec.shutdownTimeoutMs)
-        end)
+        closeServer(srv)
         srv = nil
       end
       local openOk, openedOrErr = pcall(spawnInitializedServer, spec, timeoutMs)
       if not openOk then
+        if isClosed() then
+          return closedFailure()
+        end
         local reason = (type(openedOrErr) == "table" and openedOrErr.failureReason) or "connection_lost"
         local isTransient = type(openedOrErr) == "table"
           and (openedOrErr.name == "AppServerUnavailable" or openedOrErr.isTimeout == true)
-        return {
+        return finish({
           status = "failed",
           sessionId = tostring(sessionId or ""),
           failureReason = reason,
           error = P.errMessage(openedOrErr),
           reconcile = isTransient,
-        }
+        })
       end
       srv = openedOrErr
+      rec.srv = srv
+      if isClosed() then
+        return closedFailure()
+      end
     end
 
     local ok, outcomeOrErr = pcall(function()
@@ -561,6 +630,9 @@ local function reconcileSession(sessionId, input)
         },
         timeoutMs
       )
+      if isClosed() then
+        P.raiseErr(P.newAppServerUnavailable("Codex session was closed during reconciliation"))
+      end
       local thread = (type(readRes) == "table" and P.isPlainObject(readRes.thread)) and readRes.thread or nil
       if not thread or P.nullOr(thread.id, nil) ~= threadId then
         P.raiseErr(P.newAppServerError("Codex returned a different provider thread", {
@@ -593,13 +665,20 @@ local function reconcileSession(sessionId, input)
             reconcile = false,
           }))
         end
+        -- Preserve an existing startTurn waiter when reattaching to the same live server & turn;
+        -- explicitly settle any mismatched waiter so it can never hang indefinitely.
+        local preserveWaiter = (srv == existingSrv)
+          and (srv.turnWaiter ~= nil)
+          and (srv.activeTurnId == reqTurnId)
+        if not preserveWaiter then
+          settleTurnWaiter(srv, "Codex turn waiter superseded during reconciliation")
+        end
         srv.threadId = threadId
         srv.activeTurnId = reqTurnId
         srv.providerTurnId = tostring(activeTurns[1].id)
         srv.lastTurnPair = lastTurnPair
         srv.cancelRequested = false
         srv.turnTerminalEmitted = false
-        srv.turnWaiter = nil
         recoveredTurn = true
       elseif statusType == "idle" or statusType == "notLoaded" then
         local resumeRes = srv:request(
@@ -614,6 +693,9 @@ local function reconcileSession(sessionId, input)
           },
           timeoutMs
         )
+        if isClosed() then
+          P.raiseErr(P.newAppServerUnavailable("Codex session was closed during reconciliation"))
+        end
         local resumedId = (type(resumeRes) == "table" and type(resumeRes.thread) == "table" and P.nullOr(resumeRes.thread.id, nil))
           or (type(resumeRes) == "table" and P.nullOr(resumeRes.threadId, nil))
           or nil
@@ -623,6 +705,7 @@ local function reconcileSession(sessionId, input)
             reconcile = false,
           }))
         end
+        settleTurnWaiter(srv, "Codex turn already settled before reconciliation")
         srv.threadId = threadId
         srv.model = tostring(
           (type(resumeRes) == "table" and P.isNonEmpty(resumeRes.model) and resumeRes.model)
@@ -634,13 +717,15 @@ local function reconcileSession(sessionId, input)
         srv.providerTurnId = nil
         srv.cancelRequested = false
         srv.turnTerminalEmitted = true
-        srv.turnWaiter = nil
       else
         P.raiseErr(P.newProtocolError("Unsupported Codex thread status: " .. tostring(statusType), {
           reconcile = false,
         }))
       end
 
+      if isClosed() then
+        P.raiseErr(P.newAppServerUnavailable("Codex session was closed during reconciliation"))
+      end
       sessions[sessionId] = srv
       spec.threadId = threadId
       spec.lastTurnPair = srv.lastTurnPair
@@ -654,15 +739,15 @@ local function reconcileSession(sessionId, input)
     end)
 
     if ok then
-      return outcomeOrErr
+      return finish(outcomeOrErr)
     end
 
-    if srv then
-      pcall(function()
-        srv:close(spec.shutdownTimeoutMs)
-      end)
-      srv = nil
+    if isClosed() then
+      return closedFailure()
     end
+
+    closeServer(srv)
+    srv = nil
 
     local isTransient = type(outcomeOrErr) == "table"
       and (outcomeOrErr.name == "AppServerUnavailable" or outcomeOrErr.isTimeout == true)
@@ -673,23 +758,23 @@ local function reconcileSession(sessionId, input)
       })
     else
       local reason = (type(outcomeOrErr) == "table" and outcomeOrErr.failureReason) or "protocol"
-      return {
+      return finish({
         status = "failed",
         sessionId = tostring(sessionId or ""),
         failureReason = reason,
         error = P.errMessage(outcomeOrErr),
         reconcile = isTransient,
-      }
+      })
     end
   end
 
-  return {
+  return finish({
     status = "failed",
     sessionId = tostring(sessionId or ""),
     failureReason = "connection_lost",
     error = "Codex reconciliation did not complete",
     reconcile = true,
-  }
+  })
 end
 
 local function startTurn(sessionId, input)
@@ -935,6 +1020,18 @@ end
 
 local function closeSession(sessionId)
   sessionSpecs[sessionId] = nil
+  local rec = reconcilingSessions[sessionId]
+  if rec then
+    rec.closed = true
+    reconcilingSessions[sessionId] = nil
+    local recSrv = rec.srv
+    rec.srv = nil
+    if recSrv then
+      pcall(function()
+        recSrv:close()
+      end)
+    end
+  end
   local srv = sessions[sessionId]
   if not srv then
     return
