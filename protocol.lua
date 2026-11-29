@@ -437,13 +437,13 @@ end
 function M.resolveShutdownTimeoutMs(config, input)
   if type(input) == "table" and not M.isNull(input.shutdownTimeoutMs) then
     local fromInput = M.toFiniteNumber(input.shutdownTimeoutMs)
-    if fromInput ~= nil and fromInput > 0 then
+    if fromInput ~= nil and fromInput >= 0 then
       return M.toDelayMs(fromInput)
     end
   end
   if type(config) == "table" and not M.isNull(config.shutdownTimeoutSec) then
     local sec = M.toFiniteNumber(config.shutdownTimeoutSec)
-    if sec ~= nil and sec > 0 then
+    if sec ~= nil and sec >= 0 then
       return M.toDelayMs(sec * 1000)
     end
   end
@@ -763,10 +763,13 @@ function M.mapMcpStatus(item)
   if runtimeStatus == "failed" or runtimeStatus == "cancelled" then
     return "failed", tostring(runtimeStatus)
   end
+  local authStatus = M.nullOr(item.authStatus, nil)
+  if authStatus == "notLoggedIn" then
+    return "signed_out", ""
+  end
   if type(runtimeStatus) == "string" and M.MCP_CONNECTION_MAP[runtimeStatus] then
     return M.MCP_CONNECTION_MAP[runtimeStatus], ""
   end
-  local authStatus = M.nullOr(item.authStatus, nil)
   if type(authStatus) == "string" and M.MCP_AUTH_MAP[authStatus] then
     return M.MCP_AUTH_MAP[authStatus], ""
   end

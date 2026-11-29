@@ -6,6 +6,7 @@ local P = require("./protocol")
 local S = require("./server")
 
 local sessions = {}
+local sessionSpecs = {}
 local lastKnownWorkspace = ""
 
 local function inspect(ctx, config)
@@ -332,8 +333,8 @@ local function openSession(_ctx, config, input, emit)
       local initRes = srv:initialize(startupTimeoutMs)
       if type(initRes) == "table" and P.isNonEmpty(initRes.codexHome) then
         srv.codexHome = tostring(initRes.codexHome)
-        srv:startWatches(startupTimeoutMs)
       end
+      srv:startWatches(startupTimeoutMs)
     end)
     if initOk then
       break
@@ -418,15 +419,35 @@ local function openSession(_ctx, config, input, emit)
         or ""
     )
     sessions[localId] = srv
+    sessionSpecs[localId] = {
+      localId = localId,
+      workspace = workspace,
+      env = env,
+      emit = emit,
+      sandboxPolicy = sandboxPolicy,
+      configuredModel = configuredModel,
+      configuredEffort = configuredEffort,
+      startupTimeoutMs = startupTimeoutMs,
+      shutdownTimeoutMs = shutdownTimeoutMs,
+      developerInstructions = developerInstructions,
+      threadId = srv.threadId,
+      lastTurnPair = nil,
+    }
     if emit then
       emit({
         type = "session_started",
         sessionId = localId,
+        providerThreadId = srv.threadId,
         model = srv.model,
         metadata = { providerThreadId = srv.threadId },
       })
     end
-    return { sessionId = localId, model = srv.model }
+    return {
+      sessionId = localId,
+      providerSessionId = srv.threadId,
+      providerThreadId = srv.threadId,
+      model = srv.model,
+    }
   end)
 
   if not ok then
@@ -438,19 +459,263 @@ local function openSession(_ctx, config, input, emit)
   return resultOrErr
 end
 
+local function spawnInitializedServer(spec, timeoutMs)
+  local srv = S.spawnAppServer({
+    localId = spec.localId,
+    workspace = spec.workspace,
+    env = spec.env,
+    emit = spec.emit,
+    sandboxPolicy = spec.sandboxPolicy,
+    configuredModel = spec.configuredModel,
+    configuredEffort = spec.configuredEffort,
+    startupTimeoutMs = timeoutMs,
+    shutdownTimeoutMs = spec.shutdownTimeoutMs,
+    autoDeclineRequests = false,
+    emitSessionLifecycle = true,
+  })
+  local ok, err = pcall(function()
+    local initRes = srv:initialize(timeoutMs)
+    if type(initRes) == "table" and P.isNonEmpty(initRes.codexHome) then
+      srv.codexHome = tostring(initRes.codexHome)
+    end
+    srv:startWatches(timeoutMs)
+  end)
+  if not ok then
+    pcall(function()
+      srv:close(spec.shutdownTimeoutMs)
+    end)
+    P.raiseErr(err)
+  end
+  srv.threadId = spec.threadId
+  return srv
+end
+
+-- 0.3 parity (contrib-codex/runtime.py:958-1120): reconcileSession verifies/reopens the
+-- Codex app-server connection via thread/read, re-attaching a matching active turn or
+-- calling thread/resume on idle/notLoaded threads.
+local function reconcileSession(sessionId, input)
+  local inp = type(input) == "table" and input or {}
+  local reqTurnId = P.isNonEmpty(inp.turnId) and tostring(inp.turnId) or nil
+  local spec = sessionSpecs[sessionId]
+  local srv = sessions[sessionId]
+  sessions[sessionId] = nil
+
+  local threadId = (srv and P.isNonEmpty(srv.threadId) and srv.threadId)
+    or (spec and P.isNonEmpty(spec.threadId) and spec.threadId)
+    or nil
+  if not P.isNonEmpty(threadId) then
+    return {
+      status = "failed",
+      sessionId = tostring(sessionId or ""),
+      failureReason = "state_mismatch",
+      error = "The Codex session has no provider thread to reconcile",
+      reconcile = false,
+    }
+  end
+  if not spec then
+    return {
+      status = "failed",
+      sessionId = tostring(sessionId or ""),
+      failureReason = "unavailable",
+      error = "No session input owns this Codex session",
+      reconcile = false,
+    }
+  end
+  local lastTurnPair = (srv and srv.lastTurnPair) or spec.lastTurnPair
+  local timeoutMs = spec.startupTimeoutMs
+  local rawTimeout = P.toFiniteNumber(inp.timeoutMs)
+  if rawTimeout ~= nil and rawTimeout > 0 then
+    timeoutMs = P.toDelayMs(rawTimeout)
+  end
+
+  for attempt = 1, 2 do
+    if not srv or srv.closed or srv.exited or srv.transportError ~= nil then
+      if srv then
+        pcall(function()
+          srv:close(spec.shutdownTimeoutMs)
+        end)
+        srv = nil
+      end
+      local openOk, openedOrErr = pcall(spawnInitializedServer, spec, timeoutMs)
+      if not openOk then
+        local reason = (type(openedOrErr) == "table" and openedOrErr.failureReason) or "connection_lost"
+        local isTransient = type(openedOrErr) == "table"
+          and (openedOrErr.name == "AppServerUnavailable" or openedOrErr.isTimeout == true)
+        return {
+          status = "failed",
+          sessionId = tostring(sessionId or ""),
+          failureReason = reason,
+          error = P.errMessage(openedOrErr),
+          reconcile = isTransient,
+        }
+      end
+      srv = openedOrErr
+    end
+
+    local ok, outcomeOrErr = pcall(function()
+      local readRes = srv:request(
+        "thread/read",
+        {
+          threadId = threadId,
+          includeTurns = true,
+        },
+        timeoutMs
+      )
+      local thread = (type(readRes) == "table" and P.isPlainObject(readRes.thread)) and readRes.thread or nil
+      if not thread or P.nullOr(thread.id, nil) ~= threadId then
+        P.raiseErr(P.newAppServerError("Codex returned a different provider thread", {
+          failureReason = "state_mismatch",
+          reconcile = false,
+        }))
+      end
+
+      local statusObj = P.isPlainObject(thread.status) and thread.status or {}
+      local statusType = P.nullOr(statusObj.type, nil)
+      local recoveredTurn = false
+
+      if statusType == "active" then
+        local rawTurns = P.isArray(thread.turns) and thread.turns or {}
+        local activeTurns = {}
+        for _, t in ipairs(rawTurns) do
+          if P.isPlainObject(t) and t.status == "inProgress" and P.isNonEmpty(t.id) then
+            activeTurns[#activeTurns + 1] = t
+          end
+        end
+        if
+          reqTurnId == nil
+          or #activeTurns ~= 1
+          or lastTurnPair == nil
+          or lastTurnPair.turnId ~= reqTurnId
+          or lastTurnPair.providerTurnId ~= tostring(activeTurns[1].id)
+        then
+          P.raiseErr(P.newAppServerError("The active Codex turn cannot be reconciled", {
+            failureReason = "state_mismatch",
+            reconcile = false,
+          }))
+        end
+        srv.threadId = threadId
+        srv.activeTurnId = reqTurnId
+        srv.providerTurnId = tostring(activeTurns[1].id)
+        srv.lastTurnPair = lastTurnPair
+        srv.cancelRequested = false
+        srv.turnTerminalEmitted = false
+        srv.turnWaiter = nil
+        recoveredTurn = true
+      elseif statusType == "idle" or statusType == "notLoaded" then
+        local resumeRes = srv:request(
+          "thread/resume",
+          {
+            threadId = threadId,
+            cwd = spec.workspace,
+            model = spec.configuredModel ~= nil and spec.configuredModel or P.JSON_NULL,
+            developerInstructions = spec.developerInstructions,
+            approvalPolicy = "on-request",
+            sandbox = spec.sandboxPolicy,
+          },
+          timeoutMs
+        )
+        local resumedId = (type(resumeRes) == "table" and type(resumeRes.thread) == "table" and P.nullOr(resumeRes.thread.id, nil))
+          or (type(resumeRes) == "table" and P.nullOr(resumeRes.threadId, nil))
+          or nil
+        if resumedId ~= threadId then
+          P.raiseErr(P.newAppServerError("Codex resumed a different provider thread", {
+            failureReason = "state_mismatch",
+            reconcile = false,
+          }))
+        end
+        srv.threadId = threadId
+        srv.model = tostring(
+          (type(resumeRes) == "table" and P.isNonEmpty(resumeRes.model) and resumeRes.model)
+            or spec.configuredModel
+            or srv.model
+            or ""
+        )
+        srv.activeTurnId = nil
+        srv.providerTurnId = nil
+        srv.cancelRequested = false
+        srv.turnTerminalEmitted = true
+        srv.turnWaiter = nil
+      else
+        P.raiseErr(P.newProtocolError("Unsupported Codex thread status: " .. tostring(statusType), {
+          reconcile = false,
+        }))
+      end
+
+      sessions[sessionId] = srv
+      spec.threadId = threadId
+      spec.lastTurnPair = srv.lastTurnPair
+      return {
+        status = "confirmed",
+        sessionId = sessionId,
+        providerSessionId = threadId,
+        providerThreadId = threadId,
+        recoveredTurn = recoveredTurn,
+      }
+    end)
+
+    if ok then
+      return outcomeOrErr
+    end
+
+    if srv then
+      pcall(function()
+        srv:close(spec.shutdownTimeoutMs)
+      end)
+      srv = nil
+    end
+
+    local isTransient = type(outcomeOrErr) == "table"
+      and (outcomeOrErr.name == "AppServerUnavailable" or outcomeOrErr.isTimeout == true)
+    if isTransient and attempt == 1 then
+      log.warn("Codex recovery attempt 1 failed; retrying", {
+        sessionId = sessionId,
+        error = P.errMessage(outcomeOrErr),
+      })
+    else
+      local reason = (type(outcomeOrErr) == "table" and outcomeOrErr.failureReason) or "protocol"
+      return {
+        status = "failed",
+        sessionId = tostring(sessionId or ""),
+        failureReason = reason,
+        error = P.errMessage(outcomeOrErr),
+        reconcile = isTransient,
+      }
+    end
+  end
+
+  return {
+    status = "failed",
+    sessionId = tostring(sessionId or ""),
+    failureReason = "connection_lost",
+    error = "Codex reconciliation did not complete",
+    reconcile = true,
+  }
+end
+
 local function startTurn(sessionId, input)
   local srv = sessions[sessionId]
   if not srv or srv.closed or srv.exited then
-    P.raiseBoundaryErr(P.newAppServerUnavailable("codex: session " .. tostring(sessionId) .. " is not open"))
+    return {
+      status = "failed",
+      failureReason = "connection_lost",
+      error = "codex: session " .. tostring(sessionId) .. " is not open",
+      reconcile = true,
+    }
   end
   if srv.activeTurnId ~= nil or srv.turnWaiter ~= nil then
-    P.raiseBoundaryErr("codex: session " .. tostring(sessionId) .. " already owns an active turn")
+    return {
+      status = "failed",
+      failureReason = "state_mismatch",
+      error = "codex: session " .. tostring(sessionId) .. " already owns an active turn",
+      reconcile = false,
+    }
   end
 
   local inp = type(input) == "table" and input or {}
   local turnId = not P.isNull(inp.turnId) and tostring(inp.turnId) or ""
   srv.activeTurnId = turnId
   srv.providerTurnId = nil
+  srv.cancelRequested = false
   srv.turnTerminalEmitted = false
   srv.toolStartedAt = {}
 
@@ -502,13 +767,21 @@ local function startTurn(sessionId, input)
         P.raiseErr(P.newProtocolError("Codex turn/start response missing turn.id"))
       end
       srv.providerTurnId = tostring(returnedTurnId)
+      srv.lastTurnPair = { turnId = turnId, providerTurnId = srv.providerTurnId }
+      if sessionSpecs[sessionId] then
+        sessionSpecs[sessionId].lastTurnPair = srv.lastTurnPair
+      end
     end
 
     return turnSlot:wait()
   end)
 
-  if not ok and not srv.turnTerminalEmitted then
-    srv.turnTerminalEmitted = true
+  if sessionSpecs[sessionId] and srv.lastTurnPair ~= nil then
+    sessionSpecs[sessionId].lastTurnPair = srv.lastTurnPair
+  end
+
+  local failureResult = nil
+  if not ok then
     local reason = (type(resultOrErr) == "table" and resultOrErr.failureReason) or "execution"
     local reconcile
     if type(resultOrErr) == "table" and resultOrErr.reconcile ~= nil then
@@ -516,20 +789,31 @@ local function startTurn(sessionId, input)
     else
       reconcile = reason ~= "execution"
     end
-    srv.emit({
-      type = "turn_failed",
-      sessionId = srv.localId,
-      turnId = turnId,
-      error = P.errMessage(resultOrErr),
+    local msg = P.errMessage(resultOrErr)
+    if not srv.turnTerminalEmitted then
+      srv.turnTerminalEmitted = true
+      srv.emit({
+        type = "turn_failed",
+        sessionId = srv.localId,
+        turnId = turnId,
+        error = msg,
+        failureReason = reason,
+        reconcile = reconcile,
+      })
+    end
+    failureResult = {
+      status = "failed",
       failureReason = reason,
+      error = msg,
       reconcile = reconcile,
-    })
+    }
   end
 
   -- Always clean up turn state and any lingering approval waiters.
   srv.turnWaiter = nil
   srv.activeTurnId = nil
   srv.providerTurnId = nil
+  srv.cancelRequested = false
   srv.toolStartedAt = {}
   local approvals = srv.pendingApprovals
   srv.pendingApprovals = {}
@@ -537,8 +821,8 @@ local function startTurn(sessionId, input)
     slot:resolve(P.APPROVAL_CANCELLED)
   end
 
-  if not ok then
-    P.raiseBoundaryErr(resultOrErr)
+  if failureResult ~= nil then
+    return failureResult
   end
   return resultOrErr
 end
@@ -546,15 +830,13 @@ end
 local function steerTurn(sessionId, turnId, inputText)
   local srv = sessions[sessionId]
   if not srv or srv.closed or srv.exited then
-    P.raiseBoundaryErr(P.newAppServerUnavailable("codex: session " .. tostring(sessionId) .. " is not open"))
+    return false
   end
-  if not P.isNonEmpty(srv.activeTurnId) or not P.isNonEmpty(srv.providerTurnId) then
-    P.raiseBoundaryErr("codex: session " .. tostring(sessionId) .. " has no active turn to steer")
+  if not P.isNonEmpty(srv.activeTurnId) or not P.isNonEmpty(srv.providerTurnId) or srv.cancelRequested then
+    return false
   end
   if not P.isNull(turnId) and tostring(turnId) ~= "" and tostring(turnId) ~= srv.activeTurnId then
-    P.raiseBoundaryErr(
-      "codex: steer turn mismatch (expected " .. tostring(srv.activeTurnId) .. ", got " .. tostring(turnId) .. ")"
-    )
+    return false
   end
 
   local expectedTurnId = srv.providerTurnId
@@ -570,28 +852,26 @@ local function steerTurn(sessionId, turnId, inputText)
     )
   end)
   if not ok then
-    P.raiseBoundaryErr(resultOrErr)
+    return false
   end
 
   local returnedTurnId = type(resultOrErr) == "table" and P.nullOr(resultOrErr.turnId, nil) or nil
   if returnedTurnId ~= expectedTurnId then
-    P.raiseBoundaryErr(P.newProtocolError(
-      "codex: turn/steer returned unexpected turnId (expected "
-        .. tostring(expectedTurnId)
-        .. ", got "
-        .. tostring(returnedTurnId)
-        .. ")"
-    ))
+    return false
   end
   return true
 end
 
 local function cancelTurn(sessionId, turnId)
   local srv = sessions[sessionId]
-  if not srv or srv.closed or srv.exited or not P.isNonEmpty(srv.providerTurnId) then
+  if not srv or srv.closed or srv.exited then
     return
   end
   if not P.isNull(turnId) and tostring(turnId) ~= "" and P.isNonEmpty(srv.activeTurnId) and tostring(turnId) ~= srv.activeTurnId then
+    return
+  end
+  srv.cancelRequested = true
+  if not P.isNonEmpty(srv.providerTurnId) then
     return
   end
   local ok, err = pcall(function()
@@ -612,7 +892,7 @@ local function cancelTurn(sessionId, turnId)
   end
 end
 
-local function respondApproval(sessionId, requestId, decision)
+local function respondApproval(sessionId, requestId, decision, _reason)
   local srv = sessions[sessionId]
   if not srv or P.isNull(requestId) then
     return
@@ -654,6 +934,7 @@ local function hasBackgroundJob(sessionId)
 end
 
 local function closeSession(sessionId)
+  sessionSpecs[sessionId] = nil
   local srv = sessions[sessionId]
   if not srv then
     return
@@ -666,6 +947,7 @@ return {
   inspect = inspect,
   readQuota = readQuota,
   openSession = openSession,
+  reconcileSession = reconcileSession,
   startTurn = startTurn,
   steerTurn = steerTurn,
   cancelTurn = cancelTurn,

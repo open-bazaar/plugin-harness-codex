@@ -13,6 +13,7 @@ capabilities = [
   "steer",
   "approval",
   "background_check",
+  "reconcile",
 ]
 
 [permissions]

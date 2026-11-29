@@ -31,7 +31,11 @@ function CodexAppServer.new(options)
     threadId = nil,
     providerTurnId = nil,
     activeTurnId = nil,
+    cancelRequested = false,
     turnTerminalEmitted = false,
+    finishedProviderTurns = {},
+    finishedProviderTurnOrder = {},
+    lastTurnPair = nil,
     model = "",
     seq = 0,
     stderrTail = {},
@@ -503,6 +507,12 @@ function CodexAppServer:handleServerRequestResolved(params)
   if slot then
     self.pendingApprovals[reqKey] = nil
     slot:resolve(P.APPROVAL_CANCELLED)
+    self.emit({
+      type = "approval_cancelled",
+      sessionId = self.localId,
+      turnId = self.activeTurnId or "",
+      requestId = reqKey,
+    })
   end
 end
 
@@ -795,11 +805,15 @@ function CodexAppServer:handleNotification(method, params)
   end
   if not P.isNull(incomingTurnId) then
     local tid = tostring(incomingTurnId)
+    if self.finishedProviderTurns[tid] then
+      return
+    end
     if self.providerTurnId ~= nil and tid ~= self.providerTurnId then
       return
     end
-    if self.providerTurnId == nil and self.activeTurnId ~= nil then
+    if self.providerTurnId == nil and self.activeTurnId ~= nil and not self.turnTerminalEmitted then
       self.providerTurnId = tid
+      self.lastTurnPair = { turnId = self.activeTurnId, providerTurnId = tid }
     end
   end
 
@@ -939,7 +953,7 @@ function CodexAppServer:handleNotification(method, params)
     end
 
     local ev = {
-      type = "tool_completed",
+      type = failed and "tool_failed" or "tool_completed",
       sessionId = self.localId,
       turnId = turnId,
       toolName = toolName,
@@ -1097,10 +1111,25 @@ function CodexAppServer:handleNotification(method, params)
     local turn = P.isPlainObject(params.turn) and params.turn or {}
     local status = P.nullOr(turn.status, nil)
     local turnErr = P.nullOr(turn.error, nil)
+    local completedProviderTurnId = (not P.isNull(turn.id) and tostring(turn.id))
+      or self.providerTurnId
+      or nil
+    if completedProviderTurnId ~= nil and not self.finishedProviderTurns[completedProviderTurnId] then
+      self.finishedProviderTurns[completedProviderTurnId] = true
+      self.finishedProviderTurnOrder[#self.finishedProviderTurnOrder + 1] = completedProviderTurnId
+      if #self.finishedProviderTurnOrder > 256 then
+        local evicted = table.remove(self.finishedProviderTurnOrder, 1)
+        if evicted ~= nil then
+          self.finishedProviderTurns[evicted] = nil
+        end
+      end
+    end
+    local wasCancelled = self.cancelRequested == true
     local waiter = self.turnWaiter
     self.turnWaiter = nil
     self.activeTurnId = nil
     self.providerTurnId = nil
+    self.cancelRequested = false
     self.turnTerminalEmitted = true
     self.toolStartedAt = {}
 
@@ -1126,12 +1155,35 @@ function CodexAppServer:handleNotification(method, params)
       if waiter then
         waiter:resolve({ status = "completed" })
       end
+    elseif status == "interrupted" and wasCancelled then
+      self.emit({
+        type = "turn_cancelled",
+        sessionId = self.localId,
+        turnId = turnId,
+        metadata = metadata,
+      })
+      if waiter then
+        waiter:resolve({ status = "cancelled" })
+      end
     elseif status == "failed" then
       local msg = tostring(
         (type(turnErr) == "table" and P.isNonEmpty(turnErr.message) and turnErr.message)
           or "codex turn failed"
       )
-      self.emit({
+      local errCode = nil
+      if type(turnErr) == "table" then
+        if not P.isNull(turnErr.code) then
+          errCode = tostring(turnErr.code)
+        elseif type(turnErr.codexErrorInfo) == "string" and turnErr.codexErrorInfo ~= "" then
+          errCode = turnErr.codexErrorInfo
+        elseif P.isPlainObject(turnErr.codexErrorInfo) then
+          for k in pairs(turnErr.codexErrorInfo) do
+            errCode = tostring(k)
+            break
+          end
+        end
+      end
+      local failEv = {
         type = "turn_failed",
         sessionId = self.localId,
         turnId = turnId,
@@ -1139,13 +1191,18 @@ function CodexAppServer:handleNotification(method, params)
         failureReason = "execution",
         reconcile = false,
         metadata = metadata,
-      })
+      }
+      if P.isNonEmpty(errCode) then
+        failEv.code = errCode
+      end
+      self.emit(failEv)
       if waiter then
-        waiter:reject(P.newAppServerError(msg, {
+        waiter:resolve({
+          status = "failed",
           failureReason = "execution",
+          error = msg,
           reconcile = false,
-          code = type(turnErr) == "table" and P.nullOr(turnErr.code, nil) or nil,
-        }))
+        })
       end
     else
       local statusLabel = status ~= nil and tostring(status) or "unknown"
@@ -1160,9 +1217,12 @@ function CodexAppServer:handleNotification(method, params)
         metadata = metadata,
       })
       if waiter then
-        waiter:reject(P.newProtocolError(msg, {
-          code = type(turnErr) == "table" and P.nullOr(turnErr.code, nil) or nil,
-        }))
+        waiter:resolve({
+          status = "failed",
+          failureReason = "protocol",
+          error = msg,
+          reconcile = true,
+        })
       end
     end
     return
@@ -1271,8 +1331,7 @@ function CodexAppServer:_performClose(timeoutMs)
         log.warn("Codex cleanup reached shutdown budget", { sessionId = self.localId })
       end
     else
-      pcall(self.proc.wait, self.proc)
-      procExited = true
+      waitUntil(P.nowMs() + 200)
     end
   else
     pcall(self.proc.wait, self.proc)

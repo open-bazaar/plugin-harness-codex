@@ -19,7 +19,6 @@ jobs:
     uses: open-bazaar/test-bazaar-plugin/.github/workflows/harness-ci.yml@v0
     with:
       ref: ${{ inputs.ref || github.sha }}
-      extra-test-dir: tests
       setup-cli-script: |
         npm install --global @openai/codex@latest
         codex --version
