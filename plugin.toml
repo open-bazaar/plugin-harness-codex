@@ -54,6 +54,9 @@ write_only = true
 "apiKey.title" = "API key"
 "apiKey.description" = "An OpenAI API key for this runtime."
 "apiKey.empty" = "Use the account signed in on the computer"
+"api_key.title" = "API key"
+"api_key.description" = "An OpenAI API key for this runtime."
+"api_key.empty" = "Use the account signed in on the computer"
 
 [config_schema.x-locales.zh-CN]
 "model.title" = "模型"
@@ -65,3 +68,6 @@ write_only = true
 "apiKey.title" = "API Key"
 "apiKey.description" = "这个运行时使用的 OpenAI API Key。"
 "apiKey.empty" = "用电脑上已登录的账号"
+"api_key.title" = "API Key"
+"api_key.description" = "这个运行时使用的 OpenAI API Key。"
+"api_key.empty" = "用电脑上已登录的账号"
