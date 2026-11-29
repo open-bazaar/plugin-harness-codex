@@ -301,7 +301,19 @@ local function openSession(_ctx, config, input, emit)
   local startupTimeoutMs = P.resolveStartupTimeoutMs(cfg, inp)
   local shutdownTimeoutMs = P.resolveShutdownTimeoutMs(cfg, inp)
 
-  -- Close any superseded session with the same localId.
+  -- Close any superseded session or in-flight reconciliation with the same localId.
+  local prevRec = reconcilingSessions[localId]
+  if prevRec then
+    prevRec.closed = true
+    reconcilingSessions[localId] = nil
+    local recSrv = prevRec.srv
+    prevRec.srv = nil
+    if recSrv then
+      pcall(function()
+        recSrv:close(shutdownTimeoutMs)
+      end)
+    end
+  end
   local previous = sessions[localId]
   if previous then
     sessions[localId] = nil
@@ -503,6 +515,15 @@ end
 -- Codex app-server connection via thread/read, re-attaching a matching active turn or
 -- calling thread/resume on idle/notLoaded threads.
 local function reconcileSession(sessionId, input)
+  if reconcilingSessions[sessionId] ~= nil then
+    return {
+      status = "failed",
+      sessionId = tostring(sessionId or ""),
+      failureReason = "unavailable",
+      error = "Codex session reconciliation is already in progress",
+      reconcile = true,
+    }
+  end
   local inp = type(input) == "table" and input or {}
   local reqTurnId = P.isNonEmpty(inp.turnId) and tostring(inp.turnId) or nil
   local spec = sessionSpecs[sessionId]
@@ -556,7 +577,7 @@ local function reconcileSession(sessionId, input)
   reconcilingSessions[sessionId] = rec
 
   local function isClosed()
-    return rec.closed or sessionSpecs[sessionId] ~= spec
+    return rec.closed or reconcilingSessions[sessionId] ~= rec or sessionSpecs[sessionId] ~= spec
   end
 
   local function closeServer(s)
@@ -653,33 +674,54 @@ local function reconcileSession(sessionId, input)
             activeTurns[#activeTurns + 1] = t
           end
         end
+        local activeProviderTurnId = (#activeTurns == 1) and tostring(activeTurns[1].id) or nil
         if
           reqTurnId == nil
-          or #activeTurns ~= 1
+          or activeProviderTurnId == nil
           or lastTurnPair == nil
           or lastTurnPair.turnId ~= reqTurnId
-          or lastTurnPair.providerTurnId ~= tostring(activeTurns[1].id)
+          or lastTurnPair.providerTurnId ~= activeProviderTurnId
         then
           P.raiseErr(P.newAppServerError("The active Codex turn cannot be reconciled", {
             failureReason = "state_mismatch",
             reconcile = false,
           }))
         end
-        -- Preserve an existing startTurn waiter when reattaching to the same live server & turn;
-        -- explicitly settle any mismatched waiter so it can never hang indefinitely.
-        local preserveWaiter = (srv == existingSrv)
-          and (srv.turnWaiter ~= nil)
-          and (srv.activeTurnId == reqTurnId)
-        if not preserveWaiter then
-          settleTurnWaiter(srv, "Codex turn waiter superseded during reconciliation")
+        -- If turn/completed already arrived on this live connection while thread/read was
+        -- in flight, reconcile as settled instead of reattaching a finished turn as active.
+        if
+          (srv == existingSrv)
+          and srv.finishedProviderTurns ~= nil
+          and srv.finishedProviderTurns[activeProviderTurnId]
+        then
+          settleTurnWaiter(srv, "Codex turn already settled before reconciliation")
+          srv.threadId = threadId
+          srv.activeTurnId = nil
+          srv.providerTurnId = nil
+          srv.cancelRequested = false
+          srv.turnTerminalEmitted = true
+          recoveredTurn = false
+        else
+          -- Preserve an existing startTurn waiter and pending cancellation state when
+          -- reattaching to the same live server & active turn; explicitly settle any
+          -- mismatched waiter so it can never hang indefinitely.
+          local sameLiveTurn = (srv == existingSrv)
+            and (srv.activeTurnId == reqTurnId)
+            and (srv.providerTurnId == activeProviderTurnId or srv.providerTurnId == nil)
+          local preserveWaiter = sameLiveTurn and (srv.turnWaiter ~= nil)
+          if not preserveWaiter then
+            settleTurnWaiter(srv, "Codex turn waiter superseded during reconciliation")
+          end
+          srv.threadId = threadId
+          srv.activeTurnId = reqTurnId
+          srv.providerTurnId = activeProviderTurnId
+          srv.lastTurnPair = lastTurnPair
+          if not sameLiveTurn then
+            srv.cancelRequested = false
+          end
+          srv.turnTerminalEmitted = false
+          recoveredTurn = true
         end
-        srv.threadId = threadId
-        srv.activeTurnId = reqTurnId
-        srv.providerTurnId = tostring(activeTurns[1].id)
-        srv.lastTurnPair = lastTurnPair
-        srv.cancelRequested = false
-        srv.turnTerminalEmitted = false
-        recoveredTurn = true
       elseif statusType == "idle" or statusType == "notLoaded" then
         local resumeRes = srv:request(
           "thread/resume",
