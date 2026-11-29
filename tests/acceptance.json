@@ -12,5 +12,6 @@
   "refresh_file": "AGENTS.md",
   "refresh_wait_seconds": 2,
   "background_hint": "as the foreground command in a persistent tool terminal, without a trailing `&`. Keep that terminal running after this turn.",
-  "prepare_script": "tests/prepare-e2e.sh"
+  "prepare_script": "tests/prepare-e2e.sh",
+  "startup_recovery": "codex"
 }

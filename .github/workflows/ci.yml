@@ -16,9 +16,11 @@ permissions:
 
 jobs:
   ci:
-    uses: open-bazaar/test-bazaar-plugin/.github/workflows/harness-ci.yml@v0
+    uses: open-bazaar/test-bazaar-plugin/.github/workflows/harness-ci.yml@fix/0.4-parity
     with:
       ref: ${{ inputs.ref || github.sha }}
+      runner-ref: fix/0.4-parity
+      bcn-ref: fix/harness-bcc-exec-override
       setup-cli-script: |
         npm install --global @openai/codex@latest
         codex --version
