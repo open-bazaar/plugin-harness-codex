@@ -65,35 +65,52 @@ local function inspect(ctx, config)
         { cursor = cursor ~= nil and cursor or P.JSON_NULL },
         startupTimeoutMs
       )
-      local items = (type(page) == "table" and P.isArray(page.data)) and page.data or {}
-      for _, item in ipairs(items) do
-        if P.isPlainObject(item) and item.hidden ~= true then
-          local id = (not P.isNull(item.model) and tostring(item.model))
-            or (not P.isNull(item.id) and tostring(item.id))
-            or ""
-          if id ~= "" then
-            local rawEfforts = P.isArray(item.supportedReasoningEfforts) and item.supportedReasoningEfforts or {}
-            local efforts = P.newArray()
-            for _, opt in ipairs(rawEfforts) do
-              local effort = type(opt) == "string" and opt or (type(opt) == "table" and opt.reasoningEffort or nil)
-              if type(effort) == "string" and #effort > 0 then
-                efforts[#efforts + 1] = effort
-              end
-            end
-            local entry = {
-              id = id,
-              name = P.isNonEmpty(item.displayName) and tostring(item.displayName) or id,
-              efforts = efforts,
-              default = item.isDefault == true,
-            }
-            if P.isNonEmpty(item.defaultReasoningEffort) then
-              entry.defaultEffort = tostring(item.defaultReasoningEffort)
-            end
-            models[#models + 1] = entry
+      if not P.isPlainObject(page) or not P.isArray(page.data) then
+        P.raiseErr(P.newProtocolError("Codex model/list response missing data array"))
+      end
+      for _, item in ipairs(page.data) do
+        if not P.isPlainObject(item) then
+          P.raiseErr(P.newProtocolError("Codex model/list entry must be an object"))
+        end
+        if not P.isNull(item.hidden) and type(item.hidden) ~= "boolean" then
+          P.raiseErr(P.newProtocolError("Codex model/list entry hidden must be a boolean"))
+        end
+        if item.hidden ~= true then
+          if type(item.model) ~= "string" or item.model == "" then
+            P.raiseErr(P.newProtocolError("Codex model/list entry missing string model"))
           end
+          if type(item.displayName) ~= "string" then
+            P.raiseErr(P.newProtocolError("Codex model/list entry missing string displayName"))
+          end
+          if not P.isArray(item.supportedReasoningEfforts) then
+            P.raiseErr(P.newProtocolError("Codex model/list entry missing supportedReasoningEfforts array"))
+          end
+          local efforts = P.newArray()
+          for _, opt in ipairs(item.supportedReasoningEfforts) do
+            if not P.isPlainObject(opt) or type(opt.reasoningEffort) ~= "string" or opt.reasoningEffort == "" then
+              P.raiseErr(P.newProtocolError("Codex model/list effort option missing string reasoningEffort"))
+            end
+            efforts[#efforts + 1] = opt.reasoningEffort
+          end
+          if item.defaultReasoningEffort == nil or (not P.isNull(item.defaultReasoningEffort) and type(item.defaultReasoningEffort) ~= "string") then
+            P.raiseErr(P.newProtocolError("Codex model/list entry missing defaultReasoningEffort"))
+          end
+          if type(item.isDefault) ~= "boolean" then
+            P.raiseErr(P.newProtocolError("Codex model/list entry missing boolean isDefault"))
+          end
+          local entry = {
+            id = item.model,
+            name = item.displayName,
+            efforts = efforts,
+            default = item.isDefault,
+          }
+          if P.isNonEmpty(item.defaultReasoningEffort) then
+            entry.defaultEffort = item.defaultReasoningEffort
+          end
+          models[#models + 1] = entry
         end
       end
-      local nextCursor = type(page) == "table" and P.nullOr(page.nextCursor, nil) or nil
+      local nextCursor = P.nullOr(page.nextCursor, nil)
       if nextCursor == nil or seenModelCursors[nextCursor] then
         break
       end
@@ -104,36 +121,57 @@ local function inspect(ctx, config)
     -- 2. skills/list
     local skillsParams = workspace ~= "" and { cwds = P.newArray({ workspace }) } or {}
     local skillsRes = srv:request("skills/list", skillsParams, startupTimeoutMs)
-    local skillEntries = (type(skillsRes) == "table" and P.isArray(skillsRes.data)) and skillsRes.data or {}
-    for _, entry in ipairs(skillEntries) do
-      if P.isPlainObject(entry) then
-        local entrySkills = P.isArray(entry.skills) and entry.skills or {}
-        for _, skill in ipairs(entrySkills) do
-          if P.isPlainObject(skill) and skill.enabled ~= false then
-            local name = P.isNonEmpty(skill.name) and tostring(skill.name) or ""
-            if name ~= "" then
-              local scope = (type(skill.scope) == "string" and P.SKILL_SCOPE_MAP[skill.scope]) or "system"
-              local ifaceShort = type(skill.interface) == "table" and skill.interface.shortDescription or nil
-              local description = tostring(
-                (P.isNonEmpty(ifaceShort) and ifaceShort)
-                  or (P.isNonEmpty(skill.shortDescription) and skill.shortDescription)
-                  or (P.isNonEmpty(skill.description) and skill.description)
-                  or ""
-              )
-              skills[#skills + 1] = {
-                name = name,
-                scope = scope,
-                description = description,
-              }
-            end
-          end
+    if not P.isPlainObject(skillsRes) or not P.isArray(skillsRes.data) then
+      P.raiseErr(P.newProtocolError("Codex skills/list response missing data array"))
+    end
+    for _, entry in ipairs(skillsRes.data) do
+      if not P.isPlainObject(entry) then
+        P.raiseErr(P.newProtocolError("Codex skills/list data entry must be an object"))
+      end
+      if not P.isArray(entry.skills) then
+        P.raiseErr(P.newProtocolError("Codex skills/list entry missing skills array"))
+      end
+      for _, skill in ipairs(entry.skills) do
+        if not P.isPlainObject(skill) then
+          P.raiseErr(P.newProtocolError("Codex skills/list skill entry must be an object"))
         end
-        local entryErrors = P.isArray(entry.errors) and entry.errors or {}
-        for _, errItem in ipairs(entryErrors) do
-          local msg = type(errItem) == "string" and errItem or (type(errItem) == "table" and errItem.message or nil)
-          if P.isNonEmpty(msg) then
-            skillErrors[#skillErrors + 1] = tostring(msg)
+        if not P.isNull(skill.enabled) and type(skill.enabled) ~= "boolean" then
+          P.raiseErr(P.newProtocolError("Codex skills/list skill.enabled must be a boolean"))
+        end
+        if skill.enabled ~= false then
+          if type(skill.name) ~= "string" or skill.name == "" then
+            P.raiseErr(P.newProtocolError("Codex skills/list skill missing string name"))
           end
+          if type(skill.scope) ~= "string" then
+            P.raiseErr(P.newProtocolError("Codex skills/list skill missing string scope"))
+          end
+          local scope = P.SKILL_SCOPE_MAP[skill.scope] or "system"
+          local ifaceShort = nil
+          if P.isPlainObject(skill.interface) then
+            ifaceShort = P.nullOr(skill.interface.shortDescription, nil)
+          end
+          local description = (P.isNonEmpty(ifaceShort) and ifaceShort)
+            or (P.isNonEmpty(skill.shortDescription) and skill.shortDescription)
+            or skill.description
+          if type(description) ~= "string" then
+            P.raiseErr(P.newProtocolError("Codex skills/list skill missing string description"))
+          end
+          skills[#skills + 1] = {
+            name = skill.name,
+            scope = scope,
+            description = description,
+          }
+        end
+      end
+      if not P.isNull(entry.errors) then
+        if not P.isArray(entry.errors) then
+          P.raiseErr(P.newProtocolError("Codex skills/list entry.errors must be an array"))
+        end
+        for _, errItem in ipairs(entry.errors) do
+          if not P.isPlainObject(errItem) or type(errItem.message) ~= "string" then
+            P.raiseErr(P.newProtocolError("Codex skills/list error entry missing string message"))
+          end
+          skillErrors[#skillErrors + 1] = errItem.message
         end
       end
     end
@@ -147,46 +185,60 @@ local function inspect(ctx, config)
         { cursor = cursor ~= nil and cursor or P.JSON_NULL },
         startupTimeoutMs
       )
-      local items = (type(page) == "table" and P.isArray(page.data)) and page.data or {}
-      for _, item in ipairs(items) do
-        if P.isPlainObject(item) and P.isNonEmpty(item.name) then
-          local status, errText = P.mapMcpStatus(item)
-          local rawTools = item.tools
-          local toolValues = {}
-          if P.isArray(rawTools) then
-            toolValues = rawTools
-          elseif P.isPlainObject(rawTools) then
-            for _, k in ipairs(P.sortedKeys(rawTools)) do
-              toolValues[#toolValues + 1] = rawTools[k]
-            end
-          end
-          local tools = P.newArray()
-          for _, t in ipairs(toolValues) do
-            if P.isPlainObject(t) and P.isNonEmpty(t.name) then
-              local toolEntry = { name = tostring(t.name) }
-              if P.isNonEmpty(t.description) then
-                toolEntry.description = tostring(t.description)
-              end
-              if P.isPlainObject(t.inputSchema) then
-                toolEntry.parameters = t.inputSchema
-              end
-              tools[#tools + 1] = toolEntry
-            end
-          end
-          local serverEntry = {
-            name = tostring(item.name),
-            tools = tools,
-          }
-          if status ~= "" then
-            serverEntry.status = status
-          end
-          if errText ~= "" then
-            serverEntry.error = errText
-          end
-          mcpServers[#mcpServers + 1] = serverEntry
-        end
+      if not P.isPlainObject(page) or not P.isArray(page.data) then
+        P.raiseErr(P.newProtocolError("Codex mcpServerStatus/list response missing data array"))
       end
-      local nextCursor = type(page) == "table" and P.nullOr(page.nextCursor, nil) or nil
+      for _, item in ipairs(page.data) do
+        if not P.isPlainObject(item) then
+          P.raiseErr(P.newProtocolError("Codex mcpServerStatus/list entry must be an object"))
+        end
+        if type(item.name) ~= "string" or item.name == "" then
+          P.raiseErr(P.newProtocolError("Codex mcpServerStatus/list entry missing string name"))
+        end
+        local connection, auth, status, errText = P.mapMcpState(item)
+        if not P.isPlainObject(item.tools) then
+          P.raiseErr(P.newProtocolError("Codex mcpServerStatus/list entry tools must be an object"))
+        end
+        local tools = P.newArray()
+        for _, k in ipairs(P.sortedKeys(item.tools)) do
+          local t = item.tools[k]
+          if not P.isPlainObject(t) or type(t.name) ~= "string" or t.name == "" then
+            P.raiseErr(P.newProtocolError("Codex mcpServerStatus/list tool entry missing string name"))
+          end
+          if not P.isNull(t.description) and type(t.description) ~= "string" then
+            P.raiseErr(P.newProtocolError("Codex mcpServerStatus/list tool description must be a string or null"))
+          end
+          if not P.isPlainObject(t.inputSchema) then
+            P.raiseErr(P.newProtocolError("Codex mcpServerStatus/list tool entry missing object inputSchema"))
+          end
+          local toolEntry = {
+            name = t.name,
+            parameters = t.inputSchema,
+          }
+          if P.isNonEmpty(t.description) then
+            toolEntry.description = t.description
+          end
+          tools[#tools + 1] = toolEntry
+        end
+        local serverEntry = {
+          name = item.name,
+          tools = tools,
+        }
+        if connection ~= "" then
+          serverEntry.connection = connection
+        end
+        if auth ~= "" then
+          serverEntry.auth = auth
+        end
+        if status ~= "" then
+          serverEntry.status = status
+        end
+        if errText ~= "" then
+          serverEntry.error = errText
+        end
+        mcpServers[#mcpServers + 1] = serverEntry
+      end
+      local nextCursor = P.nullOr(page.nextCursor, nil)
       if nextCursor == nil or seenMcpCursors[nextCursor] then
         break
       end
@@ -266,6 +318,85 @@ local function readQuota(ctx, config)
   return result
 end
 
+-- Shared 0.3 Connection.open parity (contrib-codex/runtime.py:621-664):
+-- Spawns a Codex app-server with SourceAudit, runs initialize + strict fs/watch on
+-- workspace and codexHome, and retries once with a fresh process on timeout.
+local function openInitializedServer(spec, opts)
+  local o = type(opts) == "table" and opts or {}
+  local isClosed = o.isClosed
+  local onSpawned = o.onSpawned
+  local closeTimeoutMs = o.closeTimeoutMs ~= nil and o.closeTimeoutMs or spec.shutdownTimeoutMs
+  local initTimeoutMs = spec.startupTimeoutMs
+
+  for attempt = 1, 2 do
+    if isClosed and isClosed() then
+      P.raiseErr(P.newAppServerUnavailable("Codex session was closed during initialization"))
+    end
+    local srv = S.spawnAppServer({
+      localId = spec.localId,
+      workspace = spec.workspace,
+      env = spec.env,
+      emit = spec.emit,
+      sandboxPolicy = spec.sandboxPolicy,
+      configuredModel = spec.configuredModel,
+      configuredEffort = spec.configuredEffort,
+      startupTimeoutMs = initTimeoutMs,
+      shutdownTimeoutMs = spec.shutdownTimeoutMs,
+      autoDeclineRequests = false,
+      emitSessionLifecycle = true,
+      auditSource = true,
+      providerSessionId = spec.threadId,
+    })
+    if onSpawned then
+      onSpawned(srv)
+    end
+
+    local initOk, initErr = pcall(function()
+      local initRes = srv:initialize(initTimeoutMs)
+      if not P.isPlainObject(initRes) or type(initRes.codexHome) ~= "string" or initRes.codexHome == "" then
+        P.raiseErr(P.newProtocolError("Codex initialize response missing codexHome"))
+      end
+      srv.codexHome = initRes.codexHome
+      srv:startWatches(initTimeoutMs)
+    end)
+    if initOk then
+      if isClosed and isClosed() then
+        pcall(function()
+          srv:close(closeTimeoutMs)
+        end)
+        if onSpawned then
+          onSpawned(nil)
+        end
+        P.raiseErr(P.newAppServerUnavailable("Codex session was closed during initialization"))
+      end
+      if P.isNonEmpty(spec.threadId) then
+        srv.threadId = spec.threadId
+      end
+      return srv
+    end
+
+    pcall(function()
+      srv:close(closeTimeoutMs)
+    end)
+    if onSpawned then
+      onSpawned(nil)
+    end
+
+    if isClosed and isClosed() then
+      P.raiseErr(P.newAppServerUnavailable("Codex session was closed during initialization"))
+    end
+
+    local isTimeout = type(initErr) == "table" and initErr.isTimeout == true
+    if not isTimeout or attempt == 2 then
+      P.raiseErr(initErr)
+    end
+    log.warn("Retrying Codex initialization after timeout", {
+      sessionId = spec.localId,
+      attempt = attempt,
+    })
+  end
+end
+
 local function openSession(_ctx, config, input, emit)
   local cfg = type(config) == "table" and config or {}
   local inp = type(input) == "table" and input or {}
@@ -301,6 +432,19 @@ local function openSession(_ctx, config, input, emit)
   local startupTimeoutMs = P.resolveStartupTimeoutMs(cfg, inp)
   local shutdownTimeoutMs = P.resolveShutdownTimeoutMs(cfg, inp)
 
+  local developerInstructions = ""
+  if P.isArray(inp.instructions) then
+    local parts = {}
+    for _, s in ipairs(inp.instructions) do
+      if not P.isNull(s) then
+        parts[#parts + 1] = tostring(s)
+      end
+    end
+    developerInstructions = table.concat(parts, "\n\n")
+  elseif not P.isNull(inp.instructions) then
+    developerInstructions = tostring(inp.instructions)
+  end
+
   -- Close any superseded session or in-flight reconciliation with the same localId.
   local prevRec = reconcilingSessions[localId]
   if prevRec then
@@ -322,66 +466,30 @@ local function openSession(_ctx, config, input, emit)
     end)
   end
 
-  local srv = nil
-  for attempt = 1, 2 do
-    local spawnOk, spawnedOrErr = pcall(S.spawnAppServer, {
-      localId = localId,
-      workspace = workspace,
-      env = env,
-      emit = emit,
-      sandboxPolicy = sandboxPolicy,
-      configuredModel = configuredModel,
-      configuredEffort = configuredEffort,
-      startupTimeoutMs = startupTimeoutMs,
-      shutdownTimeoutMs = shutdownTimeoutMs,
-      autoDeclineRequests = false,
-      emitSessionLifecycle = true,
-    })
-    if not spawnOk then
-      P.raiseBoundaryErr(spawnedOrErr)
-    end
-    srv = spawnedOrErr
+  local spec = {
+    localId = localId,
+    workspace = workspace,
+    env = env,
+    emit = emit,
+    sandboxPolicy = sandboxPolicy,
+    configuredModel = configuredModel,
+    configuredEffort = configuredEffort,
+    startupTimeoutMs = startupTimeoutMs,
+    shutdownTimeoutMs = shutdownTimeoutMs,
+    developerInstructions = developerInstructions,
+    threadId = nil,
+    lastTurnPair = nil,
+  }
 
-    local initOk, initErr = pcall(function()
-      local initRes = srv:initialize(startupTimeoutMs)
-      if type(initRes) == "table" and P.isNonEmpty(initRes.codexHome) then
-        srv.codexHome = tostring(initRes.codexHome)
-      end
-      srv:startWatches(startupTimeoutMs)
-    end)
-    if initOk then
-      break
-    end
-
-    pcall(function()
-      srv:close(shutdownTimeoutMs)
-    end)
-    srv = nil
-
-    local isTimeout = type(initErr) == "table" and initErr.isTimeout == true
-    if not isTimeout or attempt == 2 then
-      P.raiseBoundaryErr(initErr)
-    end
-    log.warn("Retrying Codex initialization after timeout", {
-      sessionId = localId,
-      attempt = attempt,
-    })
+  local openOk, srvOrErr = pcall(openInitializedServer, spec, {
+    closeTimeoutMs = shutdownTimeoutMs,
+  })
+  if not openOk then
+    P.raiseBoundaryErr(srvOrErr)
   end
+  local srv = srvOrErr
 
   local ok, resultOrErr = pcall(function()
-    local developerInstructions = ""
-    if P.isArray(inp.instructions) then
-      local parts = {}
-      for _, s in ipairs(inp.instructions) do
-        if not P.isNull(s) then
-          parts[#parts + 1] = tostring(s)
-        end
-      end
-      developerInstructions = table.concat(parts, "\n\n")
-    elseif not P.isNull(inp.instructions) then
-      developerInstructions = tostring(inp.instructions)
-    end
-
     local threadParams = {
       cwd = workspace,
       model = configuredModel ~= nil and configuredModel or P.JSON_NULL,
@@ -398,61 +506,51 @@ local function openSession(_ctx, config, input, emit)
         resumeParams[k] = v
       end
       threadRes = srv:request("thread/resume", resumeParams, startupTimeoutMs)
-      local returnedId = (type(threadRes) == "table" and type(threadRes.thread) == "table" and P.nullOr(threadRes.thread.id, nil))
-        or (type(threadRes) == "table" and P.nullOr(threadRes.threadId, nil))
-        or nil
-      if not P.isNonEmpty(returnedId) then
+      if not P.isPlainObject(threadRes) or not P.isPlainObject(threadRes.thread) or type(threadRes.thread.id) ~= "string" or threadRes.thread.id == "" then
         P.raiseErr(P.newProtocolError("Codex thread/resume response missing thread.id"))
       end
-      if tostring(returnedId) ~= expectedThreadId then
+      if threadRes.thread.id ~= expectedThreadId then
         P.raiseErr(P.newAppServerError(
           "Codex resumed a different provider thread (expected "
             .. expectedThreadId
             .. ", got "
-            .. tostring(returnedId)
+            .. threadRes.thread.id
             .. ")",
           { failureReason = "state_mismatch", reconcile = false }
         ))
       end
-      srv.threadId = tostring(returnedId)
+      if type(threadRes.model) ~= "string" then
+        P.raiseErr(P.newProtocolError("Codex thread/resume response missing string model"))
+      end
+      srv.threadId = threadRes.thread.id
+      srv.model = threadRes.model
     else
       threadRes = srv:request("thread/start", threadParams, startupTimeoutMs)
-      local returnedId = (type(threadRes) == "table" and type(threadRes.thread) == "table" and P.nullOr(threadRes.thread.id, nil))
-        or (type(threadRes) == "table" and P.nullOr(threadRes.threadId, nil))
-        or nil
-      if not P.isNonEmpty(returnedId) then
+      if not P.isPlainObject(threadRes) or not P.isPlainObject(threadRes.thread) or type(threadRes.thread.id) ~= "string" or threadRes.thread.id == "" then
         P.raiseErr(P.newProtocolError("Codex thread/start response missing thread.id"))
       end
-      srv.threadId = tostring(returnedId)
+      if type(threadRes.model) ~= "string" then
+        P.raiseErr(P.newProtocolError("Codex thread/start response missing string model"))
+      end
+      srv.threadId = threadRes.thread.id
+      srv.model = threadRes.model
     end
 
-    srv.model = tostring(
-      (type(threadRes) == "table" and P.isNonEmpty(threadRes.model) and threadRes.model)
-        or configuredModel
-        or ""
-    )
+    spec.threadId = srv.threadId
     sessions[localId] = srv
-    sessionSpecs[localId] = {
-      localId = localId,
-      workspace = workspace,
-      env = env,
-      emit = emit,
-      sandboxPolicy = sandboxPolicy,
-      configuredModel = configuredModel,
-      configuredEffort = configuredEffort,
-      startupTimeoutMs = startupTimeoutMs,
-      shutdownTimeoutMs = shutdownTimeoutMs,
-      developerInstructions = developerInstructions,
-      threadId = srv.threadId,
-      lastTurnPair = nil,
-    }
+    sessionSpecs[localId] = spec
     if emit then
       emit({
         type = "session_started",
         sessionId = localId,
+        providerSessionId = srv.threadId,
         providerThreadId = srv.threadId,
         model = srv.model,
-        metadata = { providerThreadId = srv.threadId },
+        metadata = {
+          provider = "codex",
+          providerThreadId = srv.threadId,
+          provider_session_id = srv.threadId,
+        },
       })
     end
     return {
@@ -472,37 +570,6 @@ local function openSession(_ctx, config, input, emit)
   return resultOrErr
 end
 
-local function spawnInitializedServer(spec, timeoutMs)
-  local srv = S.spawnAppServer({
-    localId = spec.localId,
-    workspace = spec.workspace,
-    env = spec.env,
-    emit = spec.emit,
-    sandboxPolicy = spec.sandboxPolicy,
-    configuredModel = spec.configuredModel,
-    configuredEffort = spec.configuredEffort,
-    startupTimeoutMs = timeoutMs,
-    shutdownTimeoutMs = spec.shutdownTimeoutMs,
-    autoDeclineRequests = false,
-    emitSessionLifecycle = true,
-  })
-  local ok, err = pcall(function()
-    local initRes = srv:initialize(timeoutMs)
-    if type(initRes) == "table" and P.isNonEmpty(initRes.codexHome) then
-      srv.codexHome = tostring(initRes.codexHome)
-    end
-    srv:startWatches(timeoutMs)
-  end)
-  if not ok then
-    pcall(function()
-      srv:close(spec.shutdownTimeoutMs)
-    end)
-    P.raiseErr(err)
-  end
-  srv.threadId = spec.threadId
-  return srv
-end
-
 local function settleTurnWaiter(srv, message)
   if srv and srv.turnWaiter ~= nil then
     local w = srv.turnWaiter
@@ -511,9 +578,10 @@ local function settleTurnWaiter(srv, message)
   end
 end
 
--- 0.3 parity (contrib-codex/runtime.py:958-1120): reconcileSession verifies/reopens the
--- Codex app-server connection via thread/read, re-attaching a matching active turn or
--- calling thread/resume on idle/notLoaded threads.
+-- 0.3 parity (contrib-codex/runtime.py:958-1128): reconcileSession verifies/reopens the
+-- Codex app-server connection (reusing the two-attempt initialize+fs/watch spawn retry)
+-- via thread/read, re-attaching a matching active turn or calling thread/resume on
+-- idle/notLoaded threads.
 local function reconcileSession(sessionId, input)
   if reconcilingSessions[sessionId] ~= nil then
     return {
@@ -614,17 +682,23 @@ local function reconcileSession(sessionId, input)
     if isClosed() then
       return closedFailure()
     end
-    if not srv or srv.closed or srv.exited or srv.transportError ~= nil then
+    if not srv or srv.closed or srv.exited or srv.stdoutDone or srv.transportError ~= nil then
       if srv then
         closeServer(srv)
         srv = nil
       end
-      local openOk, openedOrErr = pcall(spawnInitializedServer, spec, timeoutMs)
+      local openOk, openedOrErr = pcall(openInitializedServer, spec, {
+        isClosed = isClosed,
+        onSpawned = function(s)
+          rec.srv = s
+        end,
+        closeTimeoutMs = spec.shutdownTimeoutMs,
+      })
       if not openOk then
         if isClosed() then
           return closedFailure()
         end
-        local reason = (type(openedOrErr) == "table" and openedOrErr.failureReason) or "connection_lost"
+        local reason = (type(openedOrErr) == "table" and openedOrErr.failureReason) or "unavailable"
         local isTransient = type(openedOrErr) == "table"
           and (openedOrErr.name == "AppServerUnavailable" or openedOrErr.isTimeout == true)
         return finish({
@@ -654,27 +728,50 @@ local function reconcileSession(sessionId, input)
       if isClosed() then
         P.raiseErr(P.newAppServerUnavailable("Codex session was closed during reconciliation"))
       end
-      local thread = (type(readRes) == "table" and P.isPlainObject(readRes.thread)) and readRes.thread or nil
-      if not thread or P.nullOr(thread.id, nil) ~= threadId then
+      if not P.isPlainObject(readRes) or not P.isPlainObject(readRes.thread) or type(readRes.thread.id) ~= "string" then
+        P.raiseErr(P.newProtocolError("Codex thread/read response missing thread.id", {
+          reconcile = false,
+        }))
+      end
+      local thread = readRes.thread
+      if thread.id ~= threadId then
         P.raiseErr(P.newAppServerError("Codex returned a different provider thread", {
           failureReason = "state_mismatch",
           reconcile = false,
         }))
       end
 
-      local statusObj = P.isPlainObject(thread.status) and thread.status or {}
-      local statusType = P.nullOr(statusObj.type, nil)
+      if not P.isPlainObject(thread.status) or type(thread.status.type) ~= "string" then
+        P.raiseErr(P.newProtocolError("Codex thread/read response missing thread.status.type", {
+          reconcile = false,
+        }))
+      end
+      local statusType = thread.status.type
       local recoveredTurn = false
 
       if statusType == "active" then
-        local rawTurns = P.isArray(thread.turns) and thread.turns or {}
+        if not P.isArray(thread.turns) then
+          P.raiseErr(P.newProtocolError("Codex thread/read active thread missing turns array", {
+            reconcile = false,
+          }))
+        end
         local activeTurns = {}
-        for _, t in ipairs(rawTurns) do
-          if P.isPlainObject(t) and t.status == "inProgress" and P.isNonEmpty(t.id) then
+        for _, t in ipairs(thread.turns) do
+          if not P.isPlainObject(t) or type(t.status) ~= "string" then
+            P.raiseErr(P.newProtocolError("Codex thread/read turn entry missing string status", {
+              reconcile = false,
+            }))
+          end
+          if t.status == "inProgress" then
+            if type(t.id) ~= "string" or t.id == "" then
+              P.raiseErr(P.newProtocolError("Codex thread/read active turn missing string id", {
+                reconcile = false,
+              }))
+            end
             activeTurns[#activeTurns + 1] = t
           end
         end
-        local activeProviderTurnId = (#activeTurns == 1) and tostring(activeTurns[1].id) or nil
+        local activeProviderTurnId = (#activeTurns == 1) and activeTurns[1].id or nil
         if
           reqTurnId == nil
           or activeProviderTurnId == nil
@@ -716,6 +813,10 @@ local function reconcileSession(sessionId, input)
           srv.activeTurnId = reqTurnId
           srv.providerTurnId = activeProviderTurnId
           srv.lastTurnPair = lastTurnPair
+          if srv.source ~= nil then
+            srv.source.turnId = reqTurnId
+            srv.source.turns[activeProviderTurnId] = reqTurnId
+          end
           if not sameLiveTurn then
             srv.cancelRequested = false
           end
@@ -738,23 +839,25 @@ local function reconcileSession(sessionId, input)
         if isClosed() then
           P.raiseErr(P.newAppServerUnavailable("Codex session was closed during reconciliation"))
         end
-        local resumedId = (type(resumeRes) == "table" and type(resumeRes.thread) == "table" and P.nullOr(resumeRes.thread.id, nil))
-          or (type(resumeRes) == "table" and P.nullOr(resumeRes.threadId, nil))
-          or nil
-        if resumedId ~= threadId then
+        if not P.isPlainObject(resumeRes) or not P.isPlainObject(resumeRes.thread) or type(resumeRes.thread.id) ~= "string" then
+          P.raiseErr(P.newProtocolError("Codex thread/resume response missing thread.id", {
+            reconcile = false,
+          }))
+        end
+        if resumeRes.thread.id ~= threadId then
           P.raiseErr(P.newAppServerError("Codex resumed a different provider thread", {
             failureReason = "state_mismatch",
             reconcile = false,
           }))
         end
+        if type(resumeRes.model) ~= "string" then
+          P.raiseErr(P.newProtocolError("Codex thread/resume response missing string model", {
+            reconcile = false,
+          }))
+        end
         settleTurnWaiter(srv, "Codex turn already settled before reconciliation")
         srv.threadId = threadId
-        srv.model = tostring(
-          (type(resumeRes) == "table" and P.isNonEmpty(resumeRes.model) and resumeRes.model)
-            or spec.configuredModel
-            or srv.model
-            or ""
-        )
+        srv.model = resumeRes.model
         srv.activeTurnId = nil
         srv.providerTurnId = nil
         srv.cancelRequested = false
@@ -845,6 +948,9 @@ local function startTurn(sessionId, input)
   srv.cancelRequested = false
   srv.turnTerminalEmitted = false
   srv.toolStartedAt = {}
+  if srv.source ~= nil then
+    srv.source.turnId = turnId
+  end
 
   local turnSlot = P.newWaitSlot()
   srv.turnWaiter = turnSlot
@@ -855,7 +961,14 @@ local function startTurn(sessionId, input)
       type = "model_updated",
       sessionId = srv.localId,
       turnId = turnId,
+      providerSessionId = srv.threadId,
+      providerThreadId = srv.threadId,
       model = initialModel,
+      metadata = {
+        provider = "codex",
+        provider_event = "turn/start",
+        provider_session_id = srv.threadId,
+      },
     })
   end
 
@@ -886,15 +999,15 @@ local function startTurn(sessionId, input)
       srv.startupTimeoutMs
     )
 
+    if not P.isPlainObject(res) or not P.isPlainObject(res.turn) or type(res.turn.id) ~= "string" or res.turn.id == "" then
+      P.raiseErr(P.newProtocolError("Codex turn/start response missing turn.id"))
+    end
     if not srv.turnTerminalEmitted then
-      local returnedTurnId = (type(res) == "table" and type(res.turn) == "table" and P.nullOr(res.turn.id, nil))
-        or (type(res) == "table" and P.nullOr(res.turnId, nil))
-        or nil
-      if not P.isNonEmpty(returnedTurnId) then
-        P.raiseErr(P.newProtocolError("Codex turn/start response missing turn.id"))
-      end
-      srv.providerTurnId = tostring(returnedTurnId)
+      srv.providerTurnId = res.turn.id
       srv.lastTurnPair = { turnId = turnId, providerTurnId = srv.providerTurnId }
+      if srv.source ~= nil then
+        srv.source.turns[srv.providerTurnId] = turnId
+      end
       if sessionSpecs[sessionId] then
         sessionSpecs[sessionId].lastTurnPair = srv.lastTurnPair
       end
@@ -923,9 +1036,17 @@ local function startTurn(sessionId, input)
         type = "turn_failed",
         sessionId = srv.localId,
         turnId = turnId,
+        providerSessionId = srv.threadId,
+        providerThreadId = srv.threadId,
         error = msg,
         failureReason = reason,
         reconcile = reconcile,
+        metadata = {
+          event_name = "codex.turn.start.unknown",
+          provider = "codex",
+          provider_event = "turn/start",
+          provider_session_id = srv.threadId,
+        },
       })
     end
     failureResult = {

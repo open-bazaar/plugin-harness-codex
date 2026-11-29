@@ -26,29 +26,42 @@ additional_properties = false
 [config_schema.properties.model]
 type = "string"
 title = "Model"
-description = "Optional Codex model override"
+description = "The model this runtime starts its sessions with."
+empty = "The default model"
 x_inspect = "models"
 
 [config_schema.properties.effort]
 type = "string"
-title = "Reasoning Effort"
-description = "Optional Codex reasoning effort override"
+title = "Reasoning effort"
+description = "How much the model reasons before it answers; the choices depend on the model."
+empty = "The model's default"
 x_inspect = "efforts"
 
 [config_schema.properties.apiKey]
 type = "string"
-title = "OpenAI API Key"
-description = "Optional OPENAI_API_KEY override"
+title = "API key"
+description = "An OpenAI API key for this runtime."
+empty = "Use the account signed in on the computer"
 write_only = true
 
-[config_schema.properties.startupTimeoutSec]
-type = "number"
-title = "Startup Timeout (seconds)"
-description = "Timeout in seconds for Codex app-server startup and RPC handshakes"
-default = 60
+[config_schema.x-locales.en]
+"model.title" = "Model"
+"model.description" = "The model this runtime starts its sessions with."
+"model.empty" = "The default model"
+"effort.title" = "Reasoning effort"
+"effort.description" = "How much the model reasons before it answers; the choices depend on the model."
+"effort.empty" = "The model's default"
+"apiKey.title" = "API key"
+"apiKey.description" = "An OpenAI API key for this runtime."
+"apiKey.empty" = "Use the account signed in on the computer"
 
-[config_schema.properties.shutdownTimeoutSec]
-type = "number"
-title = "Shutdown Timeout (seconds)"
-description = "Timeout in seconds for graceful Codex app-server shutdown"
-default = 5
+[config_schema.x-locales.zh-CN]
+"model.title" = "模型"
+"model.description" = "这个运行时开会话时用的模型。"
+"model.empty" = "默认模型"
+"effort.title" = "推理档位"
+"effort.description" = "模型作答前推理的程度，可选的档位取决于模型。"
+"effort.empty" = "模型的默认档位"
+"apiKey.title" = "API Key"
+"apiKey.description" = "这个运行时使用的 OpenAI API Key。"
+"apiKey.empty" = "用电脑上已登录的账号"

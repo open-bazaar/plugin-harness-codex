@@ -155,6 +155,23 @@ function M.isInteger(v)
   return M.isFiniteNumber(v) and math.floor(v) == v
 end
 
+function M.isStrictInt(v)
+  return type(v) == "number" and math.type(v) == "integer"
+end
+
+function M.rawPacket(pkt)
+  if type(pkt) ~= "table" then
+    return nil
+  end
+  local out = {}
+  for k, v in pairs(pkt) do
+    if not M.isNull(v) then
+      out[k] = v
+    end
+  end
+  return out
+end
+
 function M.truncInt(n)
   local t = n >= 0 and math.floor(n) or math.ceil(n)
   return math.tointeger(t) or t
@@ -369,7 +386,7 @@ function M.newWaitSlot()
   }, WaitSlot)
 end
 
-function M.withTimeout(fn, timeoutMs, timeoutMessage)
+function M.withTimeout(fn, timeoutMs, timeoutMessage, onTimeout)
   local ms = M.toDelayMs(timeoutMs)
   if ms <= 0 then
     return fn()
@@ -383,7 +400,14 @@ function M.withTimeout(fn, timeoutMs, timeoutMessage)
       slot:reject(val)
     end
   end)
-  return slot:wait(ms, timeoutMessage)
+  local ok, val = pcall(slot.wait, slot, ms, timeoutMessage)
+  if not ok then
+    if type(onTimeout) == "function" then
+      pcall(onTimeout, val)
+    end
+    M.raiseErr(val)
+  end
+  return val
 end
 
 function M.registerSecret(val)
@@ -418,33 +442,21 @@ function M.resolveApiKey(config)
   return key
 end
 
-function M.resolveStartupTimeoutMs(config, input)
+function M.resolveStartupTimeoutMs(_config, input)
   if type(input) == "table" and not M.isNull(input.startupTimeoutMs) then
     local fromInput = M.toFiniteNumber(input.startupTimeoutMs)
     if fromInput ~= nil and fromInput > 0 then
       return M.toDelayMs(fromInput)
     end
   end
-  if type(config) == "table" and not M.isNull(config.startupTimeoutSec) then
-    local sec = M.toFiniteNumber(config.startupTimeoutSec)
-    if sec ~= nil and sec > 0 then
-      return M.toDelayMs(sec * 1000)
-    end
-  end
   return M.DEFAULT_STARTUP_TIMEOUT_MS
 end
 
-function M.resolveShutdownTimeoutMs(config, input)
+function M.resolveShutdownTimeoutMs(_config, input)
   if type(input) == "table" and not M.isNull(input.shutdownTimeoutMs) then
     local fromInput = M.toFiniteNumber(input.shutdownTimeoutMs)
     if fromInput ~= nil and fromInput >= 0 then
       return M.toDelayMs(fromInput)
-    end
-  end
-  if type(config) == "table" and not M.isNull(config.shutdownTimeoutSec) then
-    local sec = M.toFiniteNumber(config.shutdownTimeoutSec)
-    if sec ~= nil and sec >= 0 then
-      return M.toDelayMs(sec * 1000)
     end
   end
   return M.DEFAULT_SHUTDOWN_TIMEOUT_MS
@@ -598,76 +610,148 @@ function M.formatToolName(item)
   return (type(item.type) == "string" and M.TOOL_TYPE_NAMES[item.type]) or "tool"
 end
 
+local function requireStringField(obj, field, ctx)
+  local v = obj[field]
+  if type(v) ~= "string" then
+    M.raiseErr(M.newProtocolError(ctx .. "." .. field .. " must be a string"))
+  end
+  return v
+end
+
+local function requireNullableStringField(obj, field, ctx)
+  local v = obj[field]
+  if v == nil then
+    M.raiseErr(M.newProtocolError(ctx .. " missing required field " .. field))
+  end
+  if M.isNull(v) then
+    return M.JSON_NULL
+  end
+  if type(v) ~= "string" then
+    M.raiseErr(M.newProtocolError(ctx .. "." .. field .. " must be a string or null"))
+  end
+  return v
+end
+
+local function requireNullableIntField(obj, field, ctx)
+  local v = obj[field]
+  if v == nil then
+    M.raiseErr(M.newProtocolError(ctx .. " missing required field " .. field))
+  end
+  if M.isNull(v) then
+    return M.JSON_NULL
+  end
+  if not M.isStrictInt(v) then
+    M.raiseErr(M.newProtocolError(ctx .. "." .. field .. " must be an integer or null"))
+  end
+  return v
+end
+
 function M.formatToolDetail(item, name)
   local itemType = item.type
   if itemType == "commandExecution" then
+    local command = requireStringField(item, "command", "commandExecution")
+    local cwd = requireNullableStringField(item, "cwd", "commandExecution")
+    local exitCode = requireNullableIntField(item, "exitCode", "commandExecution")
+    local output = requireNullableStringField(item, "aggregatedOutput", "commandExecution")
+    if not M.isArray(item.commandActions) then
+      M.raiseErr(M.newProtocolError("commandExecution.commandActions must be an array"))
+    end
     local actions = M.newArray()
-    if M.isArray(item.commandActions) then
-      for _, a in ipairs(item.commandActions) do
-        local isTbl = type(a) == "table"
-        local entry = {
-          kind = (isTbl and type(a.type) == "string" and M.COMMAND_ACTIONS[a.type]) or "other",
-          command = isTbl and M.nullOr(a.command, "") or "",
-        }
-        if isTbl and not M.isNull(a.path) then
-          entry.path = a.path
-        end
-        if isTbl and not M.isNull(a.query) then
-          entry.query = a.query
-        end
-        actions[#actions + 1] = entry
+    for _, a in ipairs(item.commandActions) do
+      if not M.isPlainObject(a) then
+        M.raiseErr(M.newProtocolError("commandExecution.commandActions entry must be an object"))
       end
+      if type(a.type) ~= "string" or M.COMMAND_ACTIONS[a.type] == nil then
+        M.raiseErr(M.newProtocolError("Unsupported commandExecution action type: " .. tostring(a.type)))
+      end
+      local actCmd = requireStringField(a, "command", "commandExecution.action")
+      local entry = {
+        kind = M.COMMAND_ACTIONS[a.type],
+        command = actCmd,
+      }
+      if not M.isNull(a.path) then
+        if type(a.path) ~= "string" then
+          M.raiseErr(M.newProtocolError("commandExecution.action.path must be a string"))
+        end
+        entry.path = a.path
+      end
+      if not M.isNull(a.query) then
+        if type(a.query) ~= "string" then
+          M.raiseErr(M.newProtocolError("commandExecution.action.query must be a string"))
+        end
+        entry.query = a.query
+      end
+      actions[#actions + 1] = entry
     end
     return {
       kind = "command",
-      command = M.nullOr(item.command, ""),
-      cwd = M.nullOr(item.cwd, M.JSON_NULL),
-      exitCode = M.nullOr(item.exitCode, M.JSON_NULL),
-      output = M.nullOr(item.aggregatedOutput, M.JSON_NULL),
+      command = command,
+      cwd = cwd,
+      exitCode = exitCode,
+      output = output,
       actions = actions,
     }
   end
 
   if itemType == "mcpToolCall" then
+    local server = requireStringField(item, "server", "mcpToolCall")
+    local tool = requireStringField(item, "tool", "mcpToolCall")
+    if item.arguments == nil then
+      M.raiseErr(M.newProtocolError("mcpToolCall missing required field arguments"))
+    end
+    if item.result == nil then
+      M.raiseErr(M.newProtocolError("mcpToolCall missing required field result"))
+    end
     local resultText = nil
-    if type(item.result) == "table" and M.isArray(item.result.content) then
+    if not M.isNull(item.result) then
+      if not M.isPlainObject(item.result) or not M.isArray(item.result.content) then
+        M.raiseErr(M.newProtocolError("mcpToolCall.result.content must be an array"))
+      end
       local texts = {}
       for _, b in ipairs(item.result.content) do
-        if type(b) == "table" and b.type == "text" and type(b.text) == "string" then
+        if not M.isPlainObject(b) or type(b.type) ~= "string" then
+          M.raiseErr(M.newProtocolError("mcpToolCall.result.content block must have string type"))
+        end
+        if b.type == "text" then
+          if type(b.text) ~= "string" then
+            M.raiseErr(M.newProtocolError("mcpToolCall.result.content text block missing string text"))
+          end
           texts[#texts + 1] = b.text
         end
       end
       if #texts > 0 then
-        resultText = table.concat(texts, "\n")
+        local joined = table.concat(texts, "\n")
+        if joined ~= "" then
+          resultText = joined
+        end
       end
     end
     return {
       kind = "mcp",
-      server = M.nullOr(item.server, ""),
-      tool = M.nullOr(item.tool, ""),
+      server = server,
+      tool = tool,
       arguments = M.nullOr(item.arguments, M.JSON_NULL),
       result = resultText ~= nil and resultText or M.JSON_NULL,
     }
   end
 
   if itemType == "fileChange" then
+    if not M.isArray(item.changes) then
+      M.raiseErr(M.newProtocolError("fileChange.changes must be an array"))
+    end
     local changes = M.newArray()
-    if M.isArray(item.changes) then
-      for _, c in ipairs(item.changes) do
-        local cPath = ""
-        local cKind = "update"
-        if type(c) == "table" then
-          if not M.isNull(c.path) then
-            cPath = c.path
-          end
-          if type(c.kind) == "table" and not M.isNull(c.kind.type) then
-            cKind = c.kind.type
-          elseif M.isNonEmpty(c.kind) then
-            cKind = tostring(c.kind)
-          end
-        end
-        changes[#changes + 1] = { path = cPath, kind = cKind }
+    for _, c in ipairs(item.changes) do
+      if not M.isPlainObject(c) or type(c.path) ~= "string" then
+        M.raiseErr(M.newProtocolError("fileChange.changes entry missing string path"))
       end
+      if not M.isPlainObject(c.kind) or type(c.kind.type) ~= "string" then
+        M.raiseErr(M.newProtocolError("fileChange.changes entry missing kind.type"))
+      end
+      local cKind = c.kind.type
+      if cKind ~= "add" and cKind ~= "delete" and cKind ~= "update" then
+        M.raiseErr(M.newProtocolError("Unsupported fileChange kind.type: " .. tostring(cKind)))
+      end
+      changes[#changes + 1] = { path = c.path, kind = cKind }
     end
     return { kind = "change", changes = changes }
   end
@@ -675,34 +759,41 @@ function M.formatToolDetail(item, name)
   if itemType == "webSearch" then
     local act = item.action
     if M.isPlainObject(act) then
-      if act.type == "search" then
-        return { kind = "web", action = "search", query = M.nullOr(act.query, M.JSON_NULL) }
+      if act.type == "search" and act.query ~= nil then
+        local q = requireNullableStringField(act, "query", "webSearch.action")
+        return { kind = "web", action = "search", query = q }
       end
-      if act.type == "openPage" then
-        return { kind = "web", action = "open", url = M.nullOr(act.url, M.JSON_NULL) }
+      if act.type == "openPage" and act.url ~= nil then
+        local u = requireNullableStringField(act, "url", "webSearch.action")
+        return { kind = "web", action = "open", url = u }
       end
-      if act.type == "findInPage" then
+      if act.type == "findInPage" and act.url ~= nil and act.pattern ~= nil then
+        local u = requireNullableStringField(act, "url", "webSearch.action")
+        local pat = requireNullableStringField(act, "pattern", "webSearch.action")
         return {
           kind = "web",
           action = "find",
-          url = M.nullOr(act.url, M.JSON_NULL),
-          query = M.nullOr(act.pattern, M.JSON_NULL),
+          url = u,
+          query = pat,
         }
       end
     end
+    local q = requireNullableStringField(item, "query", "webSearch")
     return {
       kind = "web",
       action = "search",
-      query = M.isNonEmpty(item.query) and item.query or M.JSON_NULL,
+      query = (q ~= M.JSON_NULL and q ~= "") and q or M.JSON_NULL,
     }
   end
 
   if itemType == "imageView" then
-    return { kind = "file", action = "read", path = M.nullOr(item.path, M.JSON_NULL) }
+    local p = requireNullableStringField(item, "path", "imageView")
+    return { kind = "file", action = "read", path = p }
   end
 
   if itemType == "collabAgentToolCall" then
-    return { kind = "agent", description = M.nullOr(item.prompt, M.JSON_NULL) }
+    local prompt = requireNullableStringField(item, "prompt", "collabAgentToolCall")
+    return { kind = "agent", description = prompt }
   end
 
   local output = M.nullOr(item.result, nil)
@@ -720,60 +811,89 @@ function M.formatToolDetail(item, name)
   }
 end
 
-function M.normalizeTokenUsage(raw)
+local function requireNonNegInt(obj, field, ctxName)
+  local v = obj[field]
+  if not M.isStrictInt(v) or v < 0 then
+    M.raiseErr(M.newProtocolError(ctxName .. "." .. field .. " must be a non-negative integer"))
+  end
+  return v
+end
+
+local function optionalNonNegInt(obj, field, ctxName)
+  local v = obj[field]
+  if M.isNull(v) then
+    return nil
+  end
+  if not M.isStrictInt(v) or v < 0 then
+    M.raiseErr(M.newProtocolError(ctxName .. "." .. field .. " must be a non-negative integer"))
+  end
+  return v
+end
+
+function M.normalizeTokenUsage(raw, ctxName)
+  local label = ctxName or "tokenUsage"
   if not M.isPlainObject(raw) then
-    return nil
+    M.raiseErr(M.newProtocolError(label .. " must be an object"))
   end
-  local rawInput = M.toFiniteNumber(M.nullOr(raw.inputTokens, 0))
-  local cachedInput = M.toFiniteNumber(M.nullOr(raw.cachedInputTokens, 0))
-  local outputTokens = M.toFiniteNumber(M.nullOr(raw.outputTokens, 0))
-  local totalTokens = M.toFiniteNumber(M.nullOr(raw.totalTokens, 0))
-  if rawInput == nil or cachedInput == nil or outputTokens == nil or totalTokens == nil then
-    return nil
-  end
+  local rawInput = requireNonNegInt(raw, "inputTokens", label)
+  local cachedInput = requireNonNegInt(raw, "cachedInputTokens", label)
+  local outputTokens = requireNonNegInt(raw, "outputTokens", label)
+  local totalTokens = requireNonNegInt(raw, "totalTokens", label)
   local out = {
     inputTokens = math.max(0, rawInput - cachedInput),
-    cachedInputTokens = math.max(0, cachedInput),
-    outputTokens = math.max(0, outputTokens),
-    totalTokens = math.max(0, totalTokens),
+    cachedInputTokens = cachedInput,
+    outputTokens = outputTokens,
+    totalTokens = totalTokens,
   }
-  if not M.isNull(raw.cacheWriteInputTokens) then
-    local n = M.toFiniteNumber(raw.cacheWriteInputTokens)
-    if n ~= nil then
-      out.cacheWriteInputTokens = math.max(0, n)
-    end
+  local cacheWrite = optionalNonNegInt(raw, "cacheWriteInputTokens", label)
+  if cacheWrite ~= nil then
+    out.cacheWriteInputTokens = cacheWrite
   end
-  if not M.isNull(raw.reasoningOutputTokens) then
-    local n = M.toFiniteNumber(raw.reasoningOutputTokens)
-    if n ~= nil then
-      out.reasoningOutputTokens = math.max(0, n)
-    end
+  local reasoningOut = optionalNonNegInt(raw, "reasoningOutputTokens", label)
+  if reasoningOut ~= nil then
+    out.reasoningOutputTokens = reasoningOut
   end
   return out
 end
 
-function M.mapMcpStatus(item)
-  if type(item) ~= "table" then
-    return "", ""
+function M.mapMcpState(item)
+  if not M.isPlainObject(item) then
+    M.raiseErr(M.newProtocolError("Codex MCP server entry must be an object"))
   end
+  local connection = ""
+  local errText = ""
   if M.isNonEmpty(item.toolsError) then
-    return "failed", tostring(item.toolsError)
+    connection = "failed"
+    errText = tostring(item.toolsError)
+  else
+    local runtimeStatus = M.nullOr(item.runtimeStatus, nil)
+    if runtimeStatus == "failed" or runtimeStatus == "cancelled" then
+      connection = "failed"
+      errText = tostring(runtimeStatus)
+    elseif type(runtimeStatus) == "string" and M.MCP_CONNECTION_MAP[runtimeStatus] then
+      connection = M.MCP_CONNECTION_MAP[runtimeStatus]
+    end
   end
-  local runtimeStatus = M.nullOr(item.runtimeStatus, nil)
-  if runtimeStatus == "failed" or runtimeStatus == "cancelled" then
-    return "failed", tostring(runtimeStatus)
+
+  if item.authStatus == nil then
+    M.raiseErr(M.newProtocolError("Codex MCP server entry missing authStatus"))
   end
+  local auth = ""
   local authStatus = M.nullOr(item.authStatus, nil)
-  if authStatus == "notLoggedIn" then
-    return "signed_out", ""
-  end
-  if type(runtimeStatus) == "string" and M.MCP_CONNECTION_MAP[runtimeStatus] then
-    return M.MCP_CONNECTION_MAP[runtimeStatus], ""
+  if authStatus ~= nil and type(authStatus) ~= "string" then
+    M.raiseErr(M.newProtocolError("Codex MCP server entry authStatus must be a string or null"))
   end
   if type(authStatus) == "string" and M.MCP_AUTH_MAP[authStatus] then
-    return M.MCP_AUTH_MAP[authStatus], ""
+    auth = M.MCP_AUTH_MAP[authStatus]
   end
-  return M.isNonEmpty(runtimeStatus) and tostring(runtimeStatus) or "", ""
+
+  local status = connection ~= "" and connection or auth
+  return connection, auth, status, errText
+end
+
+function M.mapMcpStatus(item)
+  local _, _, status, errText = M.mapMcpState(item)
+  return status, errText
 end
 
 function M.buildTurnInputs(input)
@@ -826,36 +946,102 @@ function M.buildTurnInputs(input)
   return inputs
 end
 
+local function validateQuotaWindow(w)
+  if M.isNull(w) then
+    return nil, true
+  end
+  if not M.isPlainObject(w) then
+    return nil, false
+  end
+  if not M.isStrictInt(w.usedPercent) then
+    return nil, false
+  end
+  local durationMinutes = nil
+  local durationSeconds = nil
+  if not M.isNull(w.windowDurationMins) then
+    if not M.isStrictInt(w.windowDurationMins) then
+      return nil, false
+    end
+    durationMinutes = w.windowDurationMins
+    durationSeconds = durationMinutes * 60
+  end
+  local resetsAtMs = nil
+  if not M.isNull(w.resetsAt) then
+    if not M.isStrictInt(w.resetsAt) then
+      return nil, false
+    end
+    resetsAtMs = w.resetsAt * 1000
+  end
+  return {
+    remainingPercent = math.max(0, 100 - w.usedPercent),
+    durationMinutes = durationMinutes,
+    durationSeconds = durationSeconds,
+    resetsAtMs = resetsAtMs,
+  }, true
+end
+
+local function validateQuotaBucket(b)
+  if not M.isPlainObject(b) then
+    return nil, false
+  end
+  if not M.isNull(b.limitName) and type(b.limitName) ~= "string" then
+    return nil, false
+  end
+  if not M.isNull(b.normalModelSlug) and type(b.normalModelSlug) ~= "string" then
+    return nil, false
+  end
+  local primary, pOk = validateQuotaWindow(b.primary)
+  if not pOk then
+    return nil, false
+  end
+  local secondary, sOk = validateQuotaWindow(b.secondary)
+  if not sOk then
+    return nil, false
+  end
+  return {
+    limitName = M.nullOr(b.limitName, nil),
+    normalModelSlug = M.nullOr(b.normalModelSlug, nil),
+    primary = primary,
+    secondary = secondary,
+  }, true
+end
+
 function M.parseQuotaSnapshot(rl, observedAtMs)
   if not M.isPlainObject(rl) then
     return nil
   end
+  local primaryBucket, primaryOk = validateQuotaBucket(rl.rateLimits)
+  if not primaryOk then
+    return nil
+  end
+
   local bucketEntries = {}
-  if M.isPlainObject(rl.rateLimitsByLimitId) then
-    -- Preserve default ("codex") bucket first if present, matching 0.3 insertion order without arbitrary alphabetical scramble.
+  if not M.isNull(rl.rateLimitsByLimitId) then
+    if not M.isPlainObject(rl.rateLimitsByLimitId) then
+      return nil
+    end
     local keys = M.sortedKeys(rl.rateLimitsByLimitId)
     for _, k in ipairs(keys) do
       if tostring(k) == "codex" or tostring(k) == "default" then
-        local b = rl.rateLimitsByLimitId[k]
-        if M.isPlainObject(b) then
-          bucketEntries[#bucketEntries + 1] = { tostring(k), b }
+        local validated, ok = validateQuotaBucket(rl.rateLimitsByLimitId[k])
+        if not ok then
+          return nil
         end
+        bucketEntries[#bucketEntries + 1] = { tostring(k), validated }
       end
     end
     for _, k in ipairs(keys) do
       if tostring(k) ~= "codex" and tostring(k) ~= "default" then
-        local b = rl.rateLimitsByLimitId[k]
-        if M.isPlainObject(b) then
-          bucketEntries[#bucketEntries + 1] = { tostring(k), b }
+        local validated, ok = validateQuotaBucket(rl.rateLimitsByLimitId[k])
+        if not ok then
+          return nil
         end
+        bucketEntries[#bucketEntries + 1] = { tostring(k), validated }
       end
     end
   end
-  if #bucketEntries == 0 and M.isPlainObject(rl.rateLimits) then
-    bucketEntries = { { "default", rl.rateLimits } }
-  end
   if #bucketEntries == 0 then
-    return nil
+    bucketEntries = { { "default", primaryBucket } }
   end
 
   local windows = M.newArray()
@@ -863,69 +1049,40 @@ function M.parseQuotaSnapshot(rl, observedAtMs)
     local bucketId, bucket = entry[1], entry[2]
     local displayName = ""
     if M.isNonEmpty(bucket.limitName) then
-      displayName = tostring(bucket.limitName)
+      displayName = bucket.limitName
     elseif M.isNonEmpty(bucket.normalModelSlug) then
-      displayName = tostring(bucket.normalModelSlug)
+      displayName = bucket.normalModelSlug
     elseif bucketId ~= "default" and bucketId ~= "codex" and bucketId ~= "" then
-      displayName = tostring(bucketId)
+      displayName = bucketId
     end
-    local group = tostring(
-      (M.isNonEmpty(bucket.limitName) and bucket.limitName)
-        or (M.isNonEmpty(bucket.normalModelSlug) and bucket.normalModelSlug)
-        or (M.isNonEmpty(bucketId) and bucketId)
-        or "default"
-    )
+    local group = (M.isNonEmpty(bucket.limitName) and bucket.limitName)
+      or (M.isNonEmpty(bucket.normalModelSlug) and bucket.normalModelSlug)
+      or (M.isNonEmpty(bucketId) and bucketId)
+      or "default"
     local slots = {
       { "primary", bucket.primary },
       { "secondary", bucket.secondary },
     }
     for _, slot in ipairs(slots) do
       local slotName, w = slot[1], slot[2]
-      if M.isPlainObject(w) then
-        local usedRaw = w.usedPercent
-        local usedPct = nil
-        if type(usedRaw) == "number" then
-          usedPct = M.isFiniteNumber(usedRaw) and usedRaw or nil
-        elseif type(usedRaw) == "string" and M.trim(usedRaw) ~= "" then
-          usedPct = M.toFiniteNumber(usedRaw)
+      if w ~= nil then
+        local win = {
+          key = bucketId .. ":" .. slotName,
+          label = displayName,
+          group = group,
+          name = displayName,
+          remainingPercent = w.remainingPercent,
+        }
+        if w.durationSeconds ~= nil then
+          win.durationSeconds = w.durationSeconds
         end
-        if usedPct ~= nil then
-          local remainingPercent = math.max(0, math.min(100, 100 - usedPct))
-          local durationMinutes = nil
-          local durationSeconds = nil
-          if not M.isNull(w.windowDurationMins) then
-            local dm = M.toFiniteNumber(w.windowDurationMins)
-            if dm ~= nil then
-              durationMinutes = M.truncInt(dm)
-              durationSeconds = durationMinutes * 60
-            end
-          end
-          local resetsAtMs = nil
-          if not M.isNull(w.resetsAt) then
-            local ra = M.toFiniteNumber(w.resetsAt)
-            if ra ~= nil then
-              resetsAtMs = M.truncInt(ra * 1000)
-            end
-          end
-
-          local win = {
-            key = bucketId .. ":" .. slotName,
-            label = displayName,
-            group = group,
-            name = displayName,
-            remainingPercent = remainingPercent,
-          }
-          if durationSeconds ~= nil then
-            win.durationSeconds = durationSeconds
-          end
-          if durationMinutes ~= nil then
-            win.durationMinutes = durationMinutes
-          end
-          if resetsAtMs ~= nil then
-            win.resetsAtMs = resetsAtMs
-          end
-          windows[#windows + 1] = win
+        if w.durationMinutes ~= nil then
+          win.durationMinutes = w.durationMinutes
         end
+        if w.resetsAtMs ~= nil then
+          win.resetsAtMs = w.resetsAtMs
+        end
+        windows[#windows + 1] = win
       end
     end
   end

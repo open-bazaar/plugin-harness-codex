@@ -5,6 +5,7 @@ local log = require("bazaar.log")
 local process = require("bazaar.process")
 local task = require("bazaar.task")
 local P = require("./protocol")
+local SourceAudit = require("./source")
 
 local CodexAppServer = {}
 CodexAppServer.__index = CodexAppServer
@@ -13,6 +14,13 @@ local function noop() end
 
 function CodexAppServer.new(options)
   local opts = type(options) == "table" and options or {}
+  local source = nil
+  if opts.auditSource == true then
+    source = SourceAudit.new({
+      sessionId = opts.localId,
+      providerSessionId = opts.providerSessionId,
+    })
+  end
   local self = setmetatable({
     localId = opts.localId,
     proc = opts.proc,
@@ -25,6 +33,7 @@ function CodexAppServer.new(options)
     shutdownTimeoutMs = opts.shutdownTimeoutMs or P.DEFAULT_SHUTDOWN_TIMEOUT_MS,
     autoDeclineRequests = opts.autoDeclineRequests == true,
     emitSessionLifecycle = opts.emitSessionLifecycle == true,
+    source = source,
 
     codexHome = nil,
     watchTargets = {},
@@ -40,7 +49,10 @@ function CodexAppServer.new(options)
     seq = 0,
     stderrTail = {},
     stderrDone = false,
-    stderrWaitToken = nil,
+    stderrWaiters = {},
+    stdoutDone = false,
+    stdoutWaiters = {},
+    exitCode = nil,
     writing = false,
     writeWaiters = {},
 
@@ -55,6 +67,7 @@ function CodexAppServer.new(options)
     pendingRpc = {},
     pendingApprovals = {},
     activeServerRequests = {},
+    activeServerRequestCancel = {},
     cancelledRequests = {},
     handledRequests = {},
     toolStartedAt = {},
@@ -82,6 +95,28 @@ function CodexAppServer:pushStderrLine(raw)
   if P.trim(line) ~= "" then
     log.debug("codex stderr", { text = line:sub(1, 500) })
   end
+  if self.source ~= nil then
+    self.source:stderr(raw .. "\n")
+  end
+end
+
+function CodexAppServer:_waitReaderDone(kind, timeoutMs)
+  if kind == "stdout" then
+    if self.stdoutDone then
+      return true
+    end
+    local slot = P.newWaitSlot()
+    self.stdoutWaiters[#self.stdoutWaiters + 1] = slot
+    local ok = pcall(slot.wait, slot, timeoutMs)
+    return ok or self.stdoutDone
+  end
+  if self.stderrDone then
+    return true
+  end
+  local slot = P.newWaitSlot()
+  self.stderrWaiters[#self.stderrWaiters + 1] = slot
+  local ok = pcall(slot.wait, slot, timeoutMs)
+  return ok or self.stderrDone
 end
 
 function CodexAppServer:startReaders()
@@ -99,8 +134,10 @@ function CodexAppServer:startReaders()
       self:pushStderrLine(line)
     end
     self.stderrDone = true
-    if self.stderrWaitToken ~= nil then
-      task.wakeup(self.stderrWaitToken)
+    local waiters = self.stderrWaiters
+    self.stderrWaiters = {}
+    for _, slot in ipairs(waiters) do
+      slot:resolve(true)
     end
   end)
 
@@ -135,12 +172,18 @@ function CodexAppServer:startReaders()
       end
     end
 
-    local waitOk, exitInfo = pcall(proc.wait, proc)
-    if not self.stderrDone then
-      self.stderrWaitToken = {}
-      pcall(task.wait, self.stderrWaitToken, 100)
-      self.stderrWaitToken = nil
+    self.stdoutDone = true
+    local waiters = self.stdoutWaiters
+    self.stdoutWaiters = {}
+    for _, slot in ipairs(waiters) do
+      slot:resolve(true)
     end
+
+    local waitOk, exitInfo = pcall(proc.wait, proc)
+    if waitOk and type(exitInfo) == "table" and P.isInteger(exitInfo.code) then
+      self.exitCode = exitInfo.code
+    end
+    self:_waitReaderDone("stderr", 500)
     if waitOk then
       self:onExit(exitInfo)
     else
@@ -153,6 +196,9 @@ function CodexAppServer:processLine(rawLine)
   local line = P.endsWith(rawLine, "\r") and rawLine:sub(1, -2) or rawLine
   local ok, pkt = pcall(json.decode, line)
   if not ok then
+    if self.source ~= nil then
+      self.source:publish(line, "received", nil)
+    end
     self:failTransport(
       P.newProtocolError("Malformed JSONL from codex app-server: " .. line:sub(1, 200)),
       { terminate = true }
@@ -160,13 +206,19 @@ function CodexAppServer:processLine(rawLine)
     return
   end
   if not P.isPlainObject(pkt) then
+    if self.source ~= nil then
+      self.source:publish(line, "received", nil)
+    end
     self:failTransport(
       P.newProtocolError("Invalid JSON-RPC packet from codex app-server: " .. line:sub(1, 200)),
       { terminate = true }
     )
     return
   end
-  if not P.isNull(pkt.id) and type(pkt.id) ~= "number" and type(pkt.id) ~= "string" then
+  if not P.isNull(pkt.id) and not P.isStrictInt(pkt.id) and type(pkt.id) ~= "string" then
+    if self.source ~= nil then
+      self.source:publish(line, "received", nil)
+    end
     self:failTransport(
       P.newProtocolError("Invalid JSON-RPC packet id type from codex app-server"),
       { terminate = true }
@@ -174,6 +226,9 @@ function CodexAppServer:processLine(rawLine)
     return
   end
   if not P.isNull(pkt.method) and type(pkt.method) ~= "string" then
+    if self.source ~= nil then
+      self.source:publish(line, "received", nil)
+    end
     self:failTransport(
       P.newProtocolError("Invalid JSON-RPC packet method type from codex app-server"),
       { terminate = true }
@@ -181,11 +236,17 @@ function CodexAppServer:processLine(rawLine)
     return
   end
   if not P.isNull(pkt.params) and not P.isPlainObject(pkt.params) then
+    if self.source ~= nil then
+      self.source:publish(line, "received", nil)
+    end
     self:failTransport(
       P.newProtocolError("Invalid JSON-RPC packet params type from codex app-server"),
       { terminate = true }
     )
     return
+  end
+  if self.source ~= nil then
+    self.source:publish(line, "received", pkt)
   end
   self:handlePacket(pkt)
 end
@@ -208,6 +269,26 @@ end
 function CodexAppServer:_rejectAllWaiters(err, options)
   local opts = type(options) == "table" and options or {}
 
+  local writers = self.writeWaiters
+  self.writeWaiters = {}
+  for _, w in ipairs(writers) do
+    w.cancelled = true
+    if w.cancelState ~= nil then
+      w.cancelState.cancelled = true
+    end
+    task.interrupt(w.token, err)
+  end
+
+  local reqCancels = self.activeServerRequestCancel
+  self.activeServerRequestCancel = {}
+  for _, cs in pairs(reqCancels) do
+    cs.cancelled = true
+    if cs.waiter ~= nil then
+      cs.waiter.cancelled = true
+      task.interrupt(cs.waiter.token, err)
+    end
+  end
+
   local rpcs = self.pendingRpc
   self.pendingRpc = {}
   for _, slot in pairs(rpcs) do
@@ -223,6 +304,7 @@ function CodexAppServer:_rejectAllWaiters(err, options)
   if self.turnWaiter ~= nil or (self.activeTurnId ~= nil and not self.turnTerminalEmitted) then
     local waiter = self.turnWaiter
     local turnId = self.activeTurnId or ""
+    local prevProviderTurnId = self.providerTurnId
     local alreadyEmitted = self.turnTerminalEmitted
     self.turnWaiter = nil
     self.activeTurnId = nil
@@ -236,6 +318,25 @@ function CodexAppServer:_rejectAllWaiters(err, options)
       if type(err) == "table" and err.reconcile ~= nil then
         reconcile = err.reconcile == true
       end
+      local isProtocol = failureReason == "protocol"
+      local metadata = {
+        provider = "codex",
+        event_name = isProtocol and "codex.turn.protocol.unknown" or "codex.turn.transport.unknown",
+      }
+      if P.isNonEmpty(self.threadId) then
+        metadata.provider_session_id = self.threadId
+      end
+      if P.isNonEmpty(prevProviderTurnId) then
+        metadata.provider_turn_id = prevProviderTurnId
+      end
+      if #self.stderrTail > 0 then
+        local tail = P.newArray()
+        local startIdx = math.max(1, #self.stderrTail - 15)
+        for i = startIdx, #self.stderrTail do
+          tail[#tail + 1] = self.stderrTail[i]
+        end
+        metadata.stderrTail = tail
+      end
       local event = {
         type = "turn_failed",
         sessionId = self.localId,
@@ -243,14 +344,11 @@ function CodexAppServer:_rejectAllWaiters(err, options)
         error = P.errMessage(err),
         failureReason = failureReason,
         reconcile = reconcile,
+        metadata = metadata,
       }
-      if #self.stderrTail > 0 then
-        local tail = P.newArray()
-        local startIdx = math.max(1, #self.stderrTail - 15)
-        for i = startIdx, #self.stderrTail do
-          tail[#tail + 1] = self.stderrTail[i]
-        end
-        event.metadata = { stderrTail = tail }
+      if P.isNonEmpty(self.threadId) then
+        event.providerSessionId = self.threadId
+        event.providerThreadId = self.threadId
       end
       self.emit(event)
     end
@@ -284,6 +382,9 @@ function CodexAppServer:onExit(info)
   self.closed = true
 
   local code = (type(info) == "table" and not P.isNull(info.code)) and info.code or -1
+  if self.exitCode == nil and P.isInteger(code) then
+    self.exitCode = code
+  end
   local sigPart = (type(info) == "table" and P.isNonEmpty(info.signal))
     and (", signal=" .. tostring(info.signal))
     or ""
@@ -298,29 +399,97 @@ function CodexAppServer:onExit(info)
   self:failTransport(exitErr, { terminate = false })
 end
 
-function CodexAppServer:send(packet)
+function CodexAppServer:_releaseWriteLock()
+  while #self.writeWaiters > 0 do
+    local nextWaiter = table.remove(self.writeWaiters, 1)
+    if not nextWaiter.cancelled and not (nextWaiter.cancelState and nextWaiter.cancelState.cancelled) then
+      nextWaiter.handedOff = true
+      if task.wakeup(nextWaiter.token) then
+        return
+      end
+    end
+  end
+  self.writing = false
+end
+
+function CodexAppServer:send(packet, opts)
+  local sendOpts = type(opts) == "table" and opts or {}
+  local cancelState = sendOpts.cancelState
+  local deadlineMs = sendOpts.deadlineMs
+  local timeoutMsg = sendOpts.timeoutMessage or "codex stdin write timed out"
+
+  local function checkCancelled()
+    if cancelState and cancelState.cancelled then
+      P.raiseErr(P.newTimeoutError(timeoutMsg))
+    end
+    if deadlineMs ~= nil and P.nowMs() >= deadlineMs then
+      if cancelState then
+        cancelState.cancelled = true
+      end
+      P.raiseErr(P.newTimeoutError(timeoutMsg))
+    end
+  end
+
+  checkCancelled()
   if self.transportError then
     P.raiseErr(self.transportError)
   end
   if self.closed or self.exited then
     P.raiseErr(P.newAppServerUnavailable("Codex app-server is no longer running"))
   end
-  local line = json.encode(packet) .. "\n"
+
+  local data = json.encode(packet)
+  local line = data .. "\n"
 
   if self.writing then
-    local tok = {}
-    self.writeWaiters[#self.writeWaiters + 1] = tok
-    task.wait(tok)
+    local remainingMs = nil
+    if deadlineMs ~= nil then
+      remainingMs = P.toDelayMs(deadlineMs - P.nowMs())
+      if remainingMs <= 0 then
+        if cancelState then
+          cancelState.cancelled = true
+        end
+        P.raiseErr(P.newTimeoutError(timeoutMsg))
+      end
+    end
+    local waiter = {
+      token = {},
+      cancelled = false,
+      handedOff = false,
+      cancelState = cancelState,
+    }
+    if cancelState then
+      cancelState.waiter = waiter
+    end
+    self.writeWaiters[#self.writeWaiters + 1] = waiter
+    local waitOk, waitErr = pcall(task.wait, waiter.token, remainingMs)
+    if cancelState and cancelState.waiter == waiter then
+      cancelState.waiter = nil
+    end
+    if not waitOk then
+      waiter.cancelled = true
+      if waiter.handedOff then
+        self:_releaseWriteLock()
+      end
+      if type(waitErr) == "table" and waitErr.__codexError then
+        P.raiseErr(waitErr)
+      end
+      P.raiseErr(P.newTimeoutError(timeoutMsg))
+    end
   else
     self.writing = true
   end
 
   local ok, err = pcall(function()
+    checkCancelled()
     if self.transportError then
       P.raiseErr(self.transportError)
     end
     if self.closed or self.exited then
       P.raiseErr(P.newAppServerUnavailable("Codex app-server is no longer running"))
+    end
+    if self.source ~= nil then
+      self.source:publish(data, "sent", packet)
     end
     local writeOk, writeErr = pcall(self.proc.writeStdin, self.proc, line)
     if not writeOk then
@@ -330,16 +499,54 @@ function CodexAppServer:send(packet)
     end
   end)
 
-  local nextTok = table.remove(self.writeWaiters, 1)
-  if nextTok ~= nil then
-    task.wakeup(nextTok)
-  else
-    self.writing = false
-  end
+  self:_releaseWriteLock()
 
   if not ok then
     P.raiseErr(err)
   end
+end
+
+function CodexAppServer:sendWithTimeout(packet, timeoutMs, timeoutMessage, cancelState)
+  local msg = timeoutMessage or "codex stdin write timed out"
+  local tNum = P.toFiniteNumber(timeoutMs)
+  if timeoutMs ~= nil and tNum ~= nil and tNum <= 0 then
+    P.raiseErr(P.newTimeoutError(msg))
+  end
+  local waitMs = (tNum ~= nil and tNum > 0) and P.toDelayMs(tNum) or nil
+  local deadlineMs = waitMs ~= nil and (P.nowMs() + waitMs) or nil
+  local cs = cancelState or { cancelled = false, waiter = nil }
+
+  if waitMs == nil then
+    return self:send(packet, {
+      cancelState = cs,
+      timeoutMessage = msg,
+    })
+  end
+
+  local slot = P.newWaitSlot()
+  task.fork(function()
+    local sendOk, sendErr = pcall(self.send, self, packet, {
+      cancelState = cs,
+      deadlineMs = deadlineMs,
+      timeoutMessage = msg,
+    })
+    if sendOk then
+      slot:resolve(true)
+    else
+      slot:reject(sendErr)
+    end
+  end)
+
+  local ok, val = pcall(slot.wait, slot, waitMs, msg)
+  if not ok then
+    cs.cancelled = true
+    if cs.waiter ~= nil then
+      cs.waiter.cancelled = true
+      task.interrupt(cs.waiter.token, val)
+    end
+    P.raiseErr(val)
+  end
+  return val
 end
 
 function CodexAppServer:request(method, params, timeoutMs)
@@ -356,13 +563,28 @@ function CodexAppServer:request(method, params, timeoutMs)
     timeoutMs = P.DEFAULT_RPC_TIMEOUT_MS
   end
 
+  local timeoutMsg = "codex RPC " .. tostring(method) .. " timed out"
+  local tNum = P.toFiniteNumber(timeoutMs)
+  if tNum ~= nil and tNum <= 0 then
+    P.raiseErr(P.newTimeoutError(timeoutMsg))
+  end
+  local waitMs = (tNum ~= nil and tNum > 0) and P.toDelayMs(tNum) or nil
+  local deadlineMs = waitMs ~= nil and (P.nowMs() + waitMs) or nil
+
   self.seq = self.seq + 1
   local id = self.seq
   local slot = P.newWaitSlot()
   self.pendingRpc[id] = slot
 
+  local cancelState = { cancelled = false, waiter = nil }
+  local packet = { id = id, method = method, params = params }
+
   task.fork(function()
-    local sendOk, sendErr = pcall(self.send, self, { id = id, method = method, params = params })
+    local sendOk, sendErr = pcall(self.send, self, packet, {
+      cancelState = cancelState,
+      deadlineMs = deadlineMs,
+      timeoutMessage = timeoutMsg,
+    })
     if not sendOk then
       if self.pendingRpc[id] == slot then
         self.pendingRpc[id] = nil
@@ -371,13 +593,16 @@ function CodexAppServer:request(method, params, timeoutMs)
     end
   end)
 
-  local tNum = P.toFiniteNumber(timeoutMs)
-  local waitMs = (tNum ~= nil and tNum > 0) and P.toDelayMs(tNum) or nil
-  local ok, val = pcall(slot.wait, slot, waitMs, "codex RPC " .. tostring(method) .. " timed out")
+  local ok, val = pcall(slot.wait, slot, waitMs, timeoutMsg)
   if self.pendingRpc[id] == slot then
     self.pendingRpc[id] = nil
   end
   if not ok then
+    cancelState.cancelled = true
+    if cancelState.waiter ~= nil then
+      cancelState.waiter.cancelled = true
+      task.interrupt(cancelState.waiter.token, val)
+    end
     P.raiseErr(val)
   end
   return val
@@ -385,6 +610,7 @@ end
 
 function CodexAppServer:initialize(timeoutMs)
   local tMs = timeoutMs or self.startupTimeoutMs
+  local started = P.nowMs()
   local result = self:request(
     "initialize",
     {
@@ -393,52 +619,84 @@ function CodexAppServer:initialize(timeoutMs)
     },
     tMs
   )
-  self:send({ method = "initialized" })
+  local remaining = P.toDelayMs((started + tMs) - P.nowMs())
+  if remaining <= 0 then
+    P.raiseErr(P.newTimeoutError("codex initialized write timed out"))
+  end
+  self:sendWithTimeout({ method = "initialized" }, remaining, "codex initialized write timed out")
   return result
 end
 
 function CodexAppServer:startWatches(timeoutMs)
   local tMs = timeoutMs or self.startupTimeoutMs
-  local targets = {}
-  if self.workspace ~= "" then
-    targets[#targets + 1] = { "workspace", P.joinPath(self.workspace, "AGENTS.md") }
+  if self.workspace == "" then
+    P.raiseErr(P.newProtocolError("Codex session requires workspace for fs/watch"))
   end
-  if P.isNonEmpty(self.codexHome) then
-    targets[#targets + 1] = { "codex-home", P.joinPath(self.codexHome, "AGENTS.md") }
+  if not P.isNonEmpty(self.codexHome) then
+    P.raiseErr(P.newProtocolError("Codex session requires codexHome for fs/watch"))
   end
+  local targets = {
+    { "workspace", P.joinPath(self.workspace, "AGENTS.md") },
+    { "codex-home", P.joinPath(self.codexHome, "AGENTS.md") },
+  }
   self.watchTargets = {}
 
   for _, pair in ipairs(targets) do
     local watchId, targetPath = pair[1], pair[2]
-    local ok, resOrErr = pcall(function()
-      return self:request("fs/watch", { watchId = watchId, path = targetPath }, tMs)
-    end)
-    if not ok then
-      if type(resOrErr) == "table" and resOrErr.code == -32601 then
-        log.debug("codex app-server does not support fs/watch", { watchId = watchId })
-      else
-        P.raiseErr(resOrErr)
-      end
-    else
-      if type(resOrErr) ~= "table" or type(resOrErr.path) ~= "string" or resOrErr.path == "" then
-        P.raiseErr(P.newProtocolError("fs/watch response missing path"))
-      end
-      if P.normalizePath(resOrErr.path) ~= P.normalizePath(targetPath) then
-        P.raiseErr(P.newProtocolError(
-          "fs/watch returned a different path (expected " .. targetPath .. ", got " .. resOrErr.path .. ")"
-        ))
-      end
-      self.watchTargets[watchId] = targetPath
+    local res = self:request("fs/watch", { watchId = watchId, path = targetPath }, tMs)
+    if not P.isPlainObject(res) or type(res.path) ~= "string" or res.path == "" then
+      P.raiseErr(P.newProtocolError("fs/watch response missing path"))
     end
+    if P.normalizePath(res.path) ~= P.normalizePath(targetPath) then
+      P.raiseErr(P.newProtocolError(
+        "fs/watch returned a different path (expected " .. targetPath .. ", got " .. res.path .. ")"
+      ))
+    end
+    self.watchTargets[watchId] = targetPath
   end
+end
+
+function CodexAppServer:emitPacketEvent(ev, pkt, providerTurnOverride)
+  if P.isNonEmpty(self.threadId) then
+    ev.providerSessionId = self.threadId
+    ev.providerThreadId = self.threadId
+  end
+  local meta = type(ev.metadata) == "table" and ev.metadata or {}
+  ev.metadata = meta
+  meta.provider = "codex"
+  if P.isNonEmpty(self.threadId) then
+    meta.provider_session_id = self.threadId
+  end
+  local pTurnId = providerTurnOverride ~= nil and providerTurnOverride or self.providerTurnId
+  if P.isNonEmpty(pTurnId) then
+    meta.provider_turn_id = pTurnId
+  end
+  if type(pkt) == "table" then
+    if type(pkt.method) == "string" and pkt.method ~= "" then
+      meta.provider_event = pkt.method
+    end
+    local params = P.isPlainObject(pkt.params) and pkt.params or {}
+    local occurredAtMs = P.nullOr(params.completedAtMs, nil)
+    if occurredAtMs == nil then
+      occurredAtMs = P.nullOr(params.startedAtMs, nil)
+    end
+    if occurredAtMs == nil then
+      occurredAtMs = P.nullOr(pkt.emittedAtMs, nil)
+    end
+    if P.isStrictInt(occurredAtMs) then
+      meta.occurred_at_ms = occurredAtMs
+    end
+    meta.raw = P.rawPacket(pkt)
+  end
+  self.emit(ev)
 end
 
 function CodexAppServer:handlePacket(pkt)
   -- 1. Response to an outgoing client RPC request.
-  if P.isNull(pkt.method) and not P.isNull(pkt.id) and self.pendingRpc[pkt.id] ~= nil then
+  if P.isNull(pkt.method) and P.isStrictInt(pkt.id) and self.pendingRpc[pkt.id] ~= nil then
     local slot = self.pendingRpc[pkt.id]
     self.pendingRpc[pkt.id] = nil
-    if not P.isNull(pkt.error) then
+    if pkt.error ~= nil then
       local errObj = P.isPlainObject(pkt.error) and pkt.error or {}
       local message
       if type(pkt.error) == "string" then
@@ -454,7 +712,11 @@ function CodexAppServer:handlePacket(pkt)
         failureReason = "execution",
       }))
     else
-      slot:resolve(not P.isNull(pkt.result) and pkt.result or {})
+      if not P.isPlainObject(pkt.result) then
+        slot:reject(P.newProtocolError("Codex RPC result must be an object"))
+      else
+        slot:resolve(pkt.result)
+      end
     end
     return
   end
@@ -487,21 +749,38 @@ function CodexAppServer:handlePacket(pkt)
   -- 3. Server notification.
   if P.isNonEmpty(pkt.method) then
     local params = P.isPlainObject(pkt.params) and pkt.params or {}
-    if pkt.method == "serverRequest/resolved" then
-      self:handleServerRequestResolved(params)
-      return
+    local ok, err = pcall(function()
+      if pkt.method == "serverRequest/resolved" then
+        self:handleServerRequestResolved(params)
+        return
+      end
+      self:handleNotification(pkt.method, params, pkt)
+    end)
+    if not ok then
+      local protoErr = (type(err) == "table" and err.__codexError)
+        and err
+        or P.newProtocolError(P.errMessage(err))
+      self:failTransport(protoErr, { terminate = true })
     end
-    self:handleNotification(pkt.method, params)
   end
 end
 
 function CodexAppServer:handleServerRequestResolved(params)
   if P.isNull(params.requestId) then
-    return
+    P.raiseErr(P.newProtocolError("serverRequest/resolved missing requestId"))
   end
   local reqKey = tostring(params.requestId)
   if self.activeServerRequests[reqKey] then
     self.cancelledRequests[reqKey] = true
+  end
+  local cs = self.activeServerRequestCancel[reqKey]
+  if cs ~= nil then
+    self.activeServerRequestCancel[reqKey] = nil
+    cs.cancelled = true
+    if cs.waiter ~= nil then
+      cs.waiter.cancelled = true
+      task.interrupt(cs.waiter.token, P.newAppServerUnavailable("Codex server request resolved"))
+    end
   end
   local slot = self.pendingApprovals[reqKey]
   if slot then
@@ -538,7 +817,7 @@ function CodexAppServer:answerServerRequest(pkt)
     if wasCancelled or self.closed then
       return
     end
-    local code = (type(resultOrErr) == "table" and P.isInteger(resultOrErr.code))
+    local code = (type(resultOrErr) == "table" and P.isStrictInt(resultOrErr.code))
       and resultOrErr.code
       or -32603
     local msg = P.errMessage(resultOrErr)
@@ -560,15 +839,19 @@ function CodexAppServer:answerServerRequest(pkt)
     }
   end
 
+  local cancelState = { cancelled = false, waiter = nil }
+  self.activeServerRequestCancel[reqKey] = cancelState
   local sendOk, sendErr = pcall(function()
-    P.withTimeout(
-      function()
-        self:send(response)
-      end,
+    self:sendWithTimeout(
+      response,
       self.startupTimeoutMs,
-      "codex response write timed out for request " .. reqKey
+      "codex response write timed out for request " .. reqKey,
+      cancelState
     )
   end)
+  if self.activeServerRequestCancel[reqKey] == cancelState then
+    self.activeServerRequestCancel[reqKey] = nil
+  end
   if not sendOk then
     log.warn("Could not send response to Codex server request", {
       id = rawId,
@@ -714,7 +997,14 @@ function CodexAppServer:_dispatchServerRequest(pkt)
   local requestId = tostring(pkt.id)
   local approvalSlot = P.newWaitSlot()
   self.pendingApprovals[requestId] = approvalSlot
-  self.emit({
+  local approvalMeta = {}
+  if not P.isNull(params.startedAtMs) then
+    if not P.isStrictInt(params.startedAtMs) then
+      P.raiseErr(P.newProtocolError("approval request startedAtMs must be an integer"))
+    end
+    approvalMeta.created_at_ms = params.startedAtMs
+  end
+  self:emitPacketEvent({
     type = "approval_requested",
     sessionId = self.localId,
     turnId = self.activeTurnId or "",
@@ -724,7 +1014,8 @@ function CodexAppServer:_dispatchServerRequest(pkt)
     description = description,
     allowedScopes = scopes,
     details = params,
-  })
+    metadata = approvalMeta,
+  }, pkt)
 
   local rawDecision = approvalSlot:wait()
   if rawDecision == P.APPROVAL_CANCELLED or self.cancelledRequests[requestId] then
@@ -773,23 +1064,28 @@ function CodexAppServer:_dispatchServerRequest(pkt)
   return P.declineServerRequest(pkt)
 end
 
-function CodexAppServer:handleNotification(method, params)
+function CodexAppServer:handleNotification(method, params, pkt)
   -- Session-level notifications (no threadId).
   if method == "skills/changed" then
     self:emitSessionExpired()
     return
   end
   if method == "fs/changed" then
-    local watchId = not P.isNull(params.watchId) and tostring(params.watchId) or ""
-    local expected = watchId ~= "" and self.watchTargets[watchId] or nil
-    local changed = P.isArray(params.changedPaths) and params.changedPaths or {}
-    if expected then
-      local normExpected = P.normalizePath(expected)
-      for _, p in ipairs(changed) do
-        if P.normalizePath(p) == normExpected then
-          self:emitSessionExpired()
-          break
-        end
+    if type(params.watchId) ~= "string" then
+      P.raiseErr(P.newProtocolError("fs/changed missing string watchId"))
+    end
+    if not P.isArray(params.changedPaths) then
+      P.raiseErr(P.newProtocolError("fs/changed missing changedPaths array"))
+    end
+    local expected = self.watchTargets[params.watchId]
+    local normExpected = expected ~= nil and P.normalizePath(expected) or nil
+    for _, p in ipairs(params.changedPaths) do
+      if type(p) ~= "string" then
+        P.raiseErr(P.newProtocolError("fs/changed changedPaths entry must be a string"))
+      end
+      if normExpected ~= nil and P.normalizePath(p) == normExpected then
+        self:emitSessionExpired()
+        break
       end
     end
     return
@@ -800,7 +1096,7 @@ function CodexAppServer:handleNotification(method, params)
     return
   end
   local incomingTurnId = params.turnId
-  if P.isNull(incomingTurnId) and type(params.turn) == "table" then
+  if P.isNull(incomingTurnId) and P.isPlainObject(params.turn) then
     incomingTurnId = params.turn.id
   end
   if not P.isNull(incomingTurnId) then
@@ -814,109 +1110,125 @@ function CodexAppServer:handleNotification(method, params)
     if self.providerTurnId == nil and self.activeTurnId ~= nil and not self.turnTerminalEmitted then
       self.providerTurnId = tid
       self.lastTurnPair = { turnId = self.activeTurnId, providerTurnId = tid }
+      if self.source ~= nil then
+        self.source.turns[tid] = self.activeTurnId
+      end
     end
   end
 
   local turnId = self.activeTurnId or ""
 
   if method == "turn/started" then
-    self.emit({
+    self:emitPacketEvent({
       type = "turn_started",
       sessionId = self.localId,
       turnId = turnId,
       metadata = {
         eventName = "codex.turn.started",
+        event_name = "codex.turn.started",
         providerTurnId = self.providerTurnId ~= nil and self.providerTurnId or P.JSON_NULL,
       },
-    })
+    }, pkt)
     return
   end
 
   if method == "item/agentMessage/delta" then
-    if type(params.delta) == "string" and #params.delta > 0 then
-      self.emit({
-        type = "content_delta",
-        sessionId = self.localId,
-        turnId = turnId,
-        text = params.delta,
-        metadata = { kind = "agent_message" },
-      })
+    if type(params.delta) ~= "string" then
+      P.raiseErr(P.newProtocolError("item/agentMessage/delta missing string delta"))
     end
+    self:emitPacketEvent({
+      type = "content_delta",
+      sessionId = self.localId,
+      turnId = turnId,
+      text = params.delta,
+      metadata = { kind = "agent_message" },
+    }, pkt)
     return
   end
 
   if method == "item/plan/delta" then
-    if type(params.delta) == "string" and #params.delta > 0 then
-      self.emit({
-        type = "content_delta",
-        sessionId = self.localId,
-        turnId = turnId,
-        text = params.delta,
-        metadata = { kind = "plan" },
-      })
+    if type(params.delta) ~= "string" then
+      P.raiseErr(P.newProtocolError("item/plan/delta missing string delta"))
     end
+    self:emitPacketEvent({
+      type = "content_delta",
+      sessionId = self.localId,
+      turnId = turnId,
+      text = params.delta,
+      metadata = { kind = "plan" },
+    }, pkt)
     return
   end
 
   if method == "item/reasoning/summaryTextDelta" then
-    if type(params.delta) == "string" and #params.delta > 0 then
-      local metadata = { kind = "reasoning_summary" }
-      if P.isInteger(params.summaryIndex) then
-        metadata.index = params.summaryIndex
-      end
-      self.emit({
-        type = "thought_delta",
-        sessionId = self.localId,
-        turnId = turnId,
-        text = params.delta,
-        metadata = metadata,
-      })
+    if type(params.delta) ~= "string" then
+      P.raiseErr(P.newProtocolError("item/reasoning/summaryTextDelta missing string delta"))
     end
+    local metadata = { kind = "reasoning_summary" }
+    if P.isStrictInt(params.summaryIndex) then
+      metadata.index = params.summaryIndex
+    end
+    self:emitPacketEvent({
+      type = "thought_delta",
+      sessionId = self.localId,
+      turnId = turnId,
+      text = params.delta,
+      metadata = metadata,
+    }, pkt)
     return
   end
 
   if method == "item/reasoning/textDelta" then
-    if type(params.delta) == "string" and #params.delta > 0 then
-      local metadata = { kind = "reasoning_text" }
-      if P.isInteger(params.contentIndex) then
-        metadata.index = params.contentIndex
-      end
-      self.emit({
-        type = "thought_delta",
-        sessionId = self.localId,
-        turnId = turnId,
-        text = params.delta,
-        metadata = metadata,
-      })
+    if type(params.delta) ~= "string" then
+      P.raiseErr(P.newProtocolError("item/reasoning/textDelta missing string delta"))
     end
+    local metadata = { kind = "reasoning_text" }
+    if P.isStrictInt(params.contentIndex) then
+      metadata.index = params.contentIndex
+    end
+    self:emitPacketEvent({
+      type = "thought_delta",
+      sessionId = self.localId,
+      turnId = turnId,
+      text = params.delta,
+      metadata = metadata,
+    }, pkt)
     return
   end
 
   if method == "item/started" or method == "item/completed" then
     local item = params.item
-    if not P.isPlainObject(item) or type(item.type) ~= "string" or item.type == "" or P.SKIPPED_ITEM_TYPES[item.type] then
+    if not P.isPlainObject(item) then
+      P.raiseErr(P.newProtocolError(method .. " missing object params.item"))
+    end
+    if type(item.type) ~= "string" or item.type == "" then
+      P.raiseErr(P.newProtocolError(method .. " missing string item.type"))
+    end
+    if P.SKIPPED_ITEM_TYPES[item.type] then
       return
     end
     if type(item.id) ~= "string" or item.id == "" then
       return
     end
+    local tsField = method == "item/started" and "startedAtMs" or "completedAtMs"
+    if not P.isStrictInt(params[tsField]) then
+      P.raiseErr(P.newProtocolError("item lifecycle requires " .. tsField))
+    end
     if item.type == "contextCompaction" then
-      self.emit({
+      self:emitPacketEvent({
         type = method == "item/started" and "compaction_started" or "compaction_completed",
         sessionId = self.localId,
         turnId = turnId,
         metadata = { compactionId = item.id },
-      })
+      }, pkt)
       return
     end
 
     local toolName = P.formatToolName(item)
     local detail = P.formatToolDetail(item, toolName)
     if method == "item/started" then
-      if P.isInteger(params.startedAtMs) then
-        self.toolStartedAt[item.id] = params.startedAtMs
-      end
-      self.emit({
+      self.toolStartedAt[item.id] = params.startedAtMs
+      self:emitPacketEvent({
         type = "tool_started",
         sessionId = self.localId,
         turnId = turnId,
@@ -924,15 +1236,19 @@ function CodexAppServer:handleNotification(method, params)
         toolCallId = item.id,
         details = detail,
         metadata = { itemType = item.type, detail = detail },
-      })
+      }, pkt)
       return
     end
 
     local startedAt = self.toolStartedAt[item.id]
     self.toolStartedAt[item.id] = nil
     local durationMs = P.nullOr(item.durationMs, nil)
-    if durationMs == nil and startedAt ~= nil and P.isInteger(params.completedAtMs) then
-      durationMs = math.max(0, params.completedAtMs - startedAt)
+    if durationMs ~= nil then
+      if not P.isStrictInt(durationMs) then
+        P.raiseErr(P.newProtocolError("item/completed item.durationMs must be an integer"))
+      end
+    elseif startedAt ~= nil then
+      durationMs = params.completedAtMs - startedAt
     end
 
     local itemError = P.nullOr(item.error, nil)
@@ -941,14 +1257,12 @@ function CodexAppServer:handleNotification(method, params)
       or item.status == "declined"
       or item.status == "errored"
       or itemError ~= nil
-    local errorMessage = ""
+    local errorMessage = nil
     if failed then
       if type(itemError) == "string" then
         errorMessage = itemError
-      elseif P.isPlainObject(itemError) and P.isNonEmpty(itemError.message) then
-        errorMessage = tostring(itemError.message)
-      else
-        errorMessage = "tool " .. tostring(P.isNonEmpty(item.status) and item.status or "failed")
+      elseif P.isPlainObject(itemError) and type(itemError.message) == "string" then
+        errorMessage = itemError.message
       end
     end
 
@@ -967,21 +1281,22 @@ function CodexAppServer:handleNotification(method, params)
         detail = detail,
       },
     }
-    if errorMessage ~= "" then
+    if errorMessage ~= nil and errorMessage ~= "" then
       ev.error = errorMessage
     end
-    self.emit(ev)
+    self:emitPacketEvent(ev, pkt)
     return
   end
 
   if method == "item/fileChange/patchUpdated" then
-    local rawChanges = P.isArray(params.changes) and params.changes or nil
-    if not rawChanges then
-      self:failTransport(P.newProtocolError("Invalid Codex file change patch"), { terminate = true })
-      return
+    if type(params.itemId) ~= "string" or params.itemId == "" then
+      P.raiseErr(P.newProtocolError("item/fileChange/patchUpdated missing string itemId"))
+    end
+    if not P.isArray(params.changes) then
+      P.raiseErr(P.newProtocolError("Invalid Codex file change patch"))
     end
     local changes = P.newArray()
-    for _, c in ipairs(rawChanges) do
+    for _, c in ipairs(params.changes) do
       local kindType = (type(c) == "table" and type(c.kind) == "table") and c.kind.type or nil
       if
         not P.isPlainObject(c)
@@ -990,67 +1305,72 @@ function CodexAppServer:handleNotification(method, params)
         or type(c.diff) ~= "string"
         or (kindType ~= "add" and kindType ~= "delete" and kindType ~= "update")
       then
-        self:failTransport(P.newProtocolError("Invalid Codex file change patch"), { terminate = true })
-        return
+        P.raiseErr(P.newProtocolError("Invalid Codex file change patch"))
       end
       changes[#changes + 1] = { path = c.path, kind = kindType, patch = c.diff }
     end
-    self.emit({
+    self:emitPacketEvent({
       type = "tool_patch_updated",
       sessionId = self.localId,
       turnId = turnId,
-      toolCallId = not P.isNull(params.itemId) and tostring(params.itemId) or "",
+      toolCallId = params.itemId,
       metadata = { changes = changes },
-    })
+    }, pkt)
     return
   end
 
   if method == "item/commandExecution/terminalInteraction" then
-    self.emit({
+    if type(params.itemId) ~= "string" or params.itemId == "" then
+      P.raiseErr(P.newProtocolError("item/commandExecution/terminalInteraction missing string itemId"))
+    end
+    if type(params.stdin) ~= "string" then
+      P.raiseErr(P.newProtocolError("item/commandExecution/terminalInteraction missing string stdin"))
+    end
+    if not P.isNull(params.processId) and type(params.processId) ~= "string" then
+      P.raiseErr(P.newProtocolError("item/commandExecution/terminalInteraction processId must be a string or null"))
+    end
+    self:emitPacketEvent({
       type = "tool_interaction",
       sessionId = self.localId,
       turnId = turnId,
-      toolCallId = not P.isNull(params.itemId) and tostring(params.itemId) or "",
-      text = type(params.stdin) == "string" and params.stdin or "",
+      toolCallId = params.itemId,
+      text = params.stdin,
       metadata = { processId = P.nullOr(params.processId, P.JSON_NULL) },
-    })
+    }, pkt)
     return
   end
 
   if method == "model/rerouted" then
-    if P.isNonEmpty(params.toModel) then
-      self.model = tostring(params.toModel)
-      self.emit({
-        type = "model_updated",
-        sessionId = self.localId,
-        turnId = turnId,
-        model = self.model,
-      })
+    if type(params.toModel) ~= "string" or params.toModel == "" then
+      P.raiseErr(P.newProtocolError("model/rerouted missing string toModel"))
     end
+    self.model = params.toModel
+    self:emitPacketEvent({
+      type = "model_updated",
+      sessionId = self.localId,
+      turnId = turnId,
+      model = self.model,
+    }, pkt)
     return
   end
 
   if method == "thread/tokenUsage/updated" then
     local usage = params.tokenUsage
     if not P.isPlainObject(usage) then
-      return
+      P.raiseErr(P.newProtocolError("thread/tokenUsage/updated missing object params.tokenUsage"))
     end
-    local totalRaw = P.isPlainObject(usage.total) and usage.total or usage.totalTokenUsage
-    local total = P.normalizeTokenUsage(totalRaw)
-    if not total then
-      return
-    end
-    local lastRaw = P.isPlainObject(usage.last) and usage.last or usage.lastTokenUsage
-    local last = P.normalizeTokenUsage(lastRaw)
-    local payload = { total = total, cumulative = true }
-    if last then
-      payload.last = last
-    end
+    local total = P.normalizeTokenUsage(usage.total, "tokenUsage.total")
+    local last = P.normalizeTokenUsage(usage.last, "tokenUsage.last")
+    local payload = {
+      total = total,
+      last = last,
+      cumulative = true,
+    }
     if not P.isNull(usage.modelContextWindow) then
-      local cw = P.toFiniteNumber(usage.modelContextWindow)
-      if cw ~= nil then
-        payload.modelContextWindow = cw
+      if not P.isStrictInt(usage.modelContextWindow) or usage.modelContextWindow < 0 then
+        P.raiseErr(P.newProtocolError("tokenUsage.modelContextWindow must be a non-negative integer"))
       end
+      payload.modelContextWindow = usage.modelContextWindow
     end
     local ev = {
       type = "usage_updated",
@@ -1061,20 +1381,22 @@ function CodexAppServer:handleNotification(method, params)
     if self.model ~= "" then
       ev.model = self.model
     end
-    self.emit(ev)
+    self:emitPacketEvent(ev, pkt)
     return
   end
 
   if method == "error" then
     if type(params.willRetry) ~= "boolean" then
-      self:failTransport(
-        P.newProtocolError("Codex error notification params.willRetry must be a boolean"),
-        { terminate = true }
-      )
-      return
+      P.raiseErr(P.newProtocolError("Codex error notification params.willRetry must be a boolean"))
     end
-    local metadata = { will_retry = params.willRetry }
-    local info = type(params.error) == "table" and P.nullOr(params.error.codexErrorInfo, nil) or nil
+    if not P.isPlainObject(params.error) then
+      P.raiseErr(P.newProtocolError("Codex error notification missing object params.error"))
+    end
+    local metadata = {
+      event_name = "codex.turn.error",
+      will_retry = params.willRetry,
+    }
+    local info = P.nullOr(params.error.codexErrorInfo, nil)
     if P.isPlainObject(info) then
       local keyCount = 0
       local singleKey = nil
@@ -1083,33 +1405,33 @@ function CodexAppServer:handleNotification(method, params)
         singleKey = k
       end
       if keyCount ~= 1 then
-        self:failTransport(
-          P.newProtocolError("Codex codexErrorInfo must contain one error type"),
-          { terminate = true }
-        )
-        return
+        P.raiseErr(P.newProtocolError("Codex codexErrorInfo must contain one error type"))
       end
       info = singleKey
     end
     if info ~= nil then
       metadata.provider_error_type = info
     end
-    local errMsg = (type(params.error) == "table" and not P.isNull(params.error.message))
-      and tostring(params.error.message)
-      or ""
-    self.emit({
+    local errMsg = not P.isNull(params.error.message) and tostring(params.error.message) or ""
+    self:emitPacketEvent({
       type = "turn_error",
       sessionId = self.localId,
       turnId = turnId,
       error = errMsg,
       metadata = metadata,
-    })
+    }, pkt)
     return
   end
 
   if method == "turn/completed" then
-    local turn = P.isPlainObject(params.turn) and params.turn or {}
-    local status = P.nullOr(turn.status, nil)
+    if not P.isPlainObject(params.turn) then
+      P.raiseErr(P.newProtocolError("turn/completed missing object params.turn"))
+    end
+    local turn = params.turn
+    if type(turn.status) ~= "string" then
+      P.raiseErr(P.newProtocolError("turn/completed missing string turn.status"))
+    end
+    local status = turn.status
     local turnErr = P.nullOr(turn.error, nil)
     local completedProviderTurnId = (not P.isNull(turn.id) and tostring(turn.id))
       or self.providerTurnId
@@ -1141,34 +1463,37 @@ function CodexAppServer:handleNotification(method, params)
     end
 
     local metadata = {
-      status = status ~= nil and status or P.JSON_NULL,
+      status = status,
       error = turnErr ~= nil and turnErr or P.JSON_NULL,
     }
 
     if status == "completed" then
-      self.emit({
+      metadata.event_name = "codex.turn.completed"
+      self:emitPacketEvent({
         type = "turn_completed",
         sessionId = self.localId,
         turnId = turnId,
         metadata = metadata,
-      })
+      }, pkt, completedProviderTurnId)
       if waiter then
         waiter:resolve({ status = "completed" })
       end
     elseif status == "interrupted" and wasCancelled then
-      self.emit({
+      metadata.event_name = "codex.turn.cancelled"
+      self:emitPacketEvent({
         type = "turn_cancelled",
         sessionId = self.localId,
         turnId = turnId,
         metadata = metadata,
-      })
+      }, pkt, completedProviderTurnId)
       if waiter then
         waiter:resolve({ status = "cancelled" })
       end
     elseif status == "failed" then
+      metadata.event_name = "codex.turn.failed"
       local msg = tostring(
         (type(turnErr) == "table" and P.isNonEmpty(turnErr.message) and turnErr.message)
-          or "codex turn failed"
+          or "provider_failed"
       )
       local errCode = nil
       if type(turnErr) == "table" then
@@ -1195,7 +1520,7 @@ function CodexAppServer:handleNotification(method, params)
       if P.isNonEmpty(errCode) then
         failEv.code = errCode
       end
-      self.emit(failEv)
+      self:emitPacketEvent(failEv, pkt, completedProviderTurnId)
       if waiter then
         waiter:resolve({
           status = "failed",
@@ -1205,9 +1530,9 @@ function CodexAppServer:handleNotification(method, params)
         })
       end
     else
-      local statusLabel = status ~= nil and tostring(status) or "unknown"
-      local msg = "Unsupported Codex turn status: " .. statusLabel
-      self.emit({
+      metadata.event_name = "codex.turn.failed"
+      local msg = "Unsupported Codex turn status: " .. status
+      self:emitPacketEvent({
         type = "turn_failed",
         sessionId = self.localId,
         turnId = turnId,
@@ -1215,7 +1540,7 @@ function CodexAppServer:handleNotification(method, params)
         failureReason = "protocol",
         reconcile = true,
         metadata = metadata,
-      })
+      }, pkt, completedProviderTurnId)
       if waiter then
         waiter:resolve({
           status = "failed",
@@ -1231,17 +1556,21 @@ function CodexAppServer:handleNotification(method, params)
   if P.startsWith(method, "item/") then
     local suffix = method:match("/([^/]+)$") or ""
     if suffix == "progress" or suffix == "outputDelta" then
-      local text = suffix == "progress" and params.message or params.delta
-      if type(text) == "string" then
-        self.emit({
-          type = "tool_output_delta",
-          sessionId = self.localId,
-          turnId = turnId,
-          toolCallId = not P.isNull(params.itemId) and tostring(params.itemId) or "",
-          text = text,
-          metadata = { kind = suffix == "progress" and "progress" or "output" },
-        })
+      if type(params.itemId) ~= "string" or params.itemId == "" then
+        P.raiseErr(P.newProtocolError(method .. " missing string itemId"))
       end
+      local text = suffix == "progress" and params.message or params.delta
+      if type(text) ~= "string" then
+        P.raiseErr(P.newProtocolError(method .. " missing string text"))
+      end
+      self:emitPacketEvent({
+        type = "tool_output_delta",
+        sessionId = self.localId,
+        turnId = turnId,
+        toolCallId = params.itemId,
+        text = text,
+        metadata = { kind = suffix == "progress" and "progress" or "output" },
+      }, pkt)
     end
   end
 end
@@ -1279,13 +1608,20 @@ function CodexAppServer:_performClose(timeoutMs)
     emitTurnFailed = false,
   })
 
+  if type(self.proc.snapshotChildren) == "function" then
+    pcall(self.proc.snapshotChildren, self.proc)
+  end
+
   pcall(self.proc.closeStdin, self.proc)
 
   local exitTok = {}
   local procExited = self.exited
   if not procExited then
     task.fork(function()
-      pcall(self.proc.wait, self.proc)
+      local wOk, exitInfo = pcall(self.proc.wait, self.proc)
+      if wOk and type(exitInfo) == "table" and P.isInteger(exitInfo.code) then
+        self.exitCode = exitInfo.code
+      end
       procExited = true
       task.wakeup(exitTok)
     end)
@@ -1334,10 +1670,21 @@ function CodexAppServer:_performClose(timeoutMs)
       waitUntil(P.nowMs() + 200)
     end
   else
-    pcall(self.proc.wait, self.proc)
+    local wOk, exitInfo = pcall(self.proc.wait, self.proc)
+    if wOk and type(exitInfo) == "table" and P.isInteger(exitInfo.code) then
+      self.exitCode = exitInfo.code
+    end
   end
   if procExited then
     self.exited = true
+  end
+
+  -- Drain trailing stdout/stderr reader frames before declaring source close sequence.
+  self:_waitReaderDone("stdout", 2000)
+  self:_waitReaderDone("stderr", 500)
+
+  if self.source ~= nil then
+    self.source:close(self.exitCode)
   end
 end
 
