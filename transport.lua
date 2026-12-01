@@ -1,5 +1,5 @@
 -- Own a Codex JSON-lines app-server process and route requests independently of
--- turn output consumption. Translated 1-to-1 from 0.3's transport.py.
+-- turn output consumption.
 local bcn = require "bcn"
 local process = require "bcn.process"
 local errors = require "errors"

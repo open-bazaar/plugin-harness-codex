@@ -1,5 +1,4 @@
--- Structured Codex error types and HarnessFailure classification, matching 0.3's
--- transport.py AppServerError / AppServerUnavailable / failure().
+-- Structured Codex error types and HarnessFailure classification.
 local errors = {}
 
 local error_mt = {

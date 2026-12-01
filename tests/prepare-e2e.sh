@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Prepare an isolated CODEX_HOME for the shared harness acceptance suite
-# (open-bazaar/test-bazaar-plugin), mirroring the 0.3 contrib-codex provider.
+# Prepare an isolated CODEX_HOME for the shared harness acceptance suite.
 set -euo pipefail
 
 home="${BCN_E2E_HOME:?}"

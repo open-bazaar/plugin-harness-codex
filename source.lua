@@ -1,5 +1,5 @@
 -- Publish native Codex JSON-RPC protocol traffic independently of turn output
--- consumption. Translated 1-to-1 from 0.3's source.py.
+-- consumption.
 local bcn = require "bcn"
 local values = require "values"
 

@@ -1,5 +1,4 @@
 -- Translate Codex server approval requests through the public approval contract.
--- Translated 1-to-1 from 0.3's approval.py.
 local bcn = require "bcn"
 local errors = require "errors"
 local values = require "values"

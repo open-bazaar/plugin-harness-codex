@@ -1,5 +1,4 @@
--- OpenAI Codex CLI as an agent's harness: 0.3's lifespan, HARNESS offer, and
--- BuilderConfig.inspect translated to bcn 0.4's harness contract commands.
+-- OpenAI Codex CLI as an agent's harness.
 local bcn = require "bcn"
 local errors = require "errors"
 local inspection = require "inspection"

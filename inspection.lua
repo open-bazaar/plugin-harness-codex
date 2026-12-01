@@ -1,5 +1,5 @@
 -- Query Codex metadata (CLI version, models, skills, MCP servers) without creating
--- an agent thread or turn. Translated 1-to-1 from 0.3's inspection.py.
+-- an agent thread or turn.
 local bcn = require "bcn"
 local process = require "bcn.process"
 local approval = require "approval"

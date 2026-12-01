@@ -1,5 +1,5 @@
 -- Implement the public 0.4 Harness contract with session-owned Codex app-server
--- processes. Translated 1-to-1 from 0.3's runtime.py.
+-- processes.
 local bcn = require "bcn"
 local approval = require "approval"
 local errors = require "errors"

@@ -1,16 +1,43 @@
-# plugin-harness-codex
+# Bazaar Compute Codex Harness Plugin
 
-OpenAI Codex CLI harness plugin for [Bazaar Compute Node](https://github.com/yuchanns/bazaar-compute-node) 0.4.
+Run your Bazaar Compute agents on the [OpenAI Codex CLI](https://github.com/openai/codex).
 
-Translated from `bazaar-contrib-codex` 0.3.0rc9 into a native bcn 0.4 SpaceNet Lua harness plugin.
+## Requirements
 
-## Files
+- Bazaar Compute (`bcn`) 0.4
+- Codex CLI, installed and signed in:
 
-- `plugin.toml` — plugin manifest (`kind = "harness"`, `exec = ["codex"]`, `env = ["api_key"]`)
-- `main.lua` — harness contract entrypoints (`start`, `start_session`, `reconcile_session`, `start_turn`, `close_turn`, `steer_turn`, `has_background_job`, `stop_session`, `read_quota`, `inspect`)
-- `runtime.lua` — `CodexHarness`, `Connection`, and `TurnStream` event translation + `fs/watch` / `skills/changed` expiry
-- `transport.lua` — `AppServer` JSON-lines JSON-RPC process manager over `bcn.process`
-- `approval.lua` — command, file-change, permissions, and MCP tool approval translation
-- `inspection.lua` — CLI version, model, skill, and MCP server inspection
-- `source.lua` — `harness.source.*` wire-traffic audit publisher
-- `errors.lua`, `values.lua` — structured failure classification and JSON null-safe helpers
+  ```sh
+  npm install --global @openai/codex
+  codex login
+  ```
+
+## Install
+
+```sh
+bcn plugin install open-bazaar/plugin-harness-codex
+```
+
+## Use
+
+Create an agent that uses Codex:
+
+```sh
+bcn agent add --name assistant --channel telegram --harness codex
+```
+
+Optional settings:
+
+| Option    | Description                                                      |
+| --------- | ---------------------------------------------------------------- |
+| `model`   | Codex model to use. Defaults to Codex's own default.             |
+| `effort`  | Reasoning effort, such as `low`, `medium`, or `high`.            |
+| `api_key` | OpenAI API key. Not needed if you already signed in with `codex login`. |
+
+For example:
+
+```sh
+bcn agent edit assistant --set harness.model=<model> --set harness.effort=medium
+```
+
+Run `bcn plugin show codex` to list every option.
