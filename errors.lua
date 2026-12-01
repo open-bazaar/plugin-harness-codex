@@ -40,6 +40,14 @@ function errors.is(err, kind)
 	return type(err) == "table" and err.kind == kind
 end
 
+-- io_code returns the structured error code from a bcn.error raised by .io, or nil.
+function errors.io_code(err)
+	if type(err) == "table" and type(err.code) == "string" and err.code ~= "" then
+		return err.code
+	end
+	return nil
+end
+
 function errors.message(err)
 	if type(err) == "table" and type(err.message) == "string" and err.message ~= "" then
 		return err.message

@@ -54,7 +54,7 @@ local function run_version(workspace, timeout_ms)
 		env = {},
 	})
 	if not ok then
-		return false, nil, tostring(proc)
+		return false, nil, errors.message(proc)
 	end
 	local stdout_parts, stderr_parts = {}, {}
 	local out_done, err_done, exit_done = false, false, false
@@ -166,7 +166,9 @@ function inspection.inspect(workspace, timeout_ms)
 				return approval.decline(packet)
 			end,
 			function(packet)
-				bcn.log.debug("Codex inspection notification: %s", tostring(packet.method))
+				if bcn.log.enabled("debug") then
+					bcn.log.debug("Codex inspection notification: %s", tostring(packet.method))
+				end
 			end,
 			budget,
 			nil

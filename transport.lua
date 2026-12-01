@@ -9,22 +9,6 @@ local transport = {}
 
 local EMPTY = values.EMPTY
 
--- chomp drops one trailing "\n" or "\r\n"; host read_line keeps the newline.
-local function chomp(line)
-	local n = #line
-	local e = n
-	if e > 0 and line:byte(e) == 10 then
-		e = e - 1
-		if e > 0 and line:byte(e) == 13 then
-			e = e - 1
-		end
-	end
-	if e == n then
-		return line
-	end
-	return line:sub(1, e)
-end
-
 -- EventQueue buffers incoming notifications/requests and terminal errors for TurnStream.
 local EventQueue = {}
 EventQueue.__index = EventQueue
@@ -100,10 +84,11 @@ function transport.start(workspace, environment, handler, notify, timeout_ms, so
 		command = "codex",
 		args = { "app-server", "--listen", "stdio://" },
 		dir = workspace,
-		env = environment or {},
+		env = environment or EMPTY,
+		trim_newline = true,
 	})
 	if not ok then
-		error(errors.os_error(tostring(proc)), 0)
+		error(errors.os_error(errors.message(proc), errors.io_code(proc)), 0)
 	end
 	local self = setmetatable({
 		proc = proc,
@@ -217,9 +202,9 @@ function AppServer:write(packet)
 		if tail ~= nil and tail ~= "" then
 			msg = msg .. ": " .. tail
 		elseif err ~= nil then
-			msg = msg .. ": " .. tostring(err)
+			msg = msg .. ": " .. errors.message(err)
 		end
-		error(errors.unavailable(msg, self.exit_code), 0)
+		error(errors.unavailable(msg, self.exit_code or errors.io_code(err)), 0)
 	end)
 end
 
@@ -339,11 +324,10 @@ end
 function AppServer:read_loop()
 	local ok, err = pcall(function()
 		while true do
-			local line = self.proc:read_line()
-			if line == nil then
+			local data = self.proc:read_line()
+			if data == nil then
 				break
 			end
-			local data = chomp(line)
 			local dec_ok, decoded = pcall(bcn.json.decode, data)
 			if not dec_ok then
 				if self.source ~= nil then
@@ -444,9 +428,8 @@ function AppServer:read_errors_loop()
 			if line == nil then
 				break
 			end
-			local trimmed = chomp(line)
-			self.stderr_last = trimmed
-			bcn.log.debug("Codex app-server stderr: %s", trimmed)
+			self.stderr_last = line
+			bcn.log.debug("Codex app-server stderr: %s", line)
 			if self.source ~= nil then
 				self.source:stderr(line)
 			end
