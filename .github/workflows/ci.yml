@@ -5,63 +5,24 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  e2e:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: inspect-quota
-            test: ^TestCodexInspectAndQuotaLive$
-          - name: multi-turn-approval
-            test: ^TestCodexLiveMultiTurnAndApproval$
-          - name: steering
-            test: ^TestCodexLiveMidTurnSteering$
-          - name: recovery-refresh
-            test: ^TestCodexLiveSessionRecoveryAndRefresh$
-    name: e2e (${{ matrix.name }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Setup Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: "1.27"
-          check-latest: true
-          cache-dependency-path: "tests/go.sum"
-
-      - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24"
-
-      - name: Install Codex
-        run: |
-          npm install --global @openai/codex@latest
-          codex --version
-
-      - name: Enable user namespaces for Codex sandbox
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-      - name: Start AI gateway
-        uses: yuchanns/setup-ai-gateway@564af746413273335294b725ff195acde1501f3d
-        id: gateway
-        with:
-          context-size: "131072"
-
-      - name: Run live Codex E2E (${{ matrix.name }})
-        working-directory: tests
-        env:
-          AI_GATEWAY_BASE_URL: ${{ steps.gateway.outputs.base-url }}
-          AI_API_KEY: ${{ steps.gateway.outputs.api-key }}
-          CODEX_E2E_MODEL: ${{ steps.gateway.outputs.model }}
-        run: |
-          go vet ./...
-          go test -v -race -count=1 -timeout 25m -run "${{ matrix.test }}" .
+  ci:
+    uses: open-bazaar/test-bazaar-plugin/.github/workflows/harness-ci.yml@v0
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+      # The Codex host support is still in the 0.4 stack (Task 11); move back to 0.4 once it lands.
+      bcn-ref: feat/0.4-task-11-actorloop-codex
+      setup-cli-script: |
+        npm install --global @openai/codex@latest
+        codex --version
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      artifact-prefix: codex-e2e
