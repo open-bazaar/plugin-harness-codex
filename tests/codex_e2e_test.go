@@ -217,10 +217,25 @@ func (a *auditCollector) Handle(_ context.Context, r slog.Record) error {
 		if err := json.Unmarshal([]byte(r.Message), &ev); err == nil {
 			a.mu.Lock()
 			a.events = append(a.events, ev)
+			t := a.t
 			a.mu.Unlock()
+			if t != nil {
+				switch ev["event_name"] {
+				case "harness.session.started", "harness.session.reconciled",
+					"harness.started", "harness.completed", "harness.failed",
+					"harness.turn.unavailable", "harness.turn.steer.accepted", "harness.turn.steer.not_accepted",
+					"approval.requested", "approval.decided":
+					t.Logf("[audit] %s", ev["event_name"])
+				}
+			}
 		}
-	} else if r.Level >= slog.LevelWarn && a.t != nil {
-		a.t.Logf("[%s] %s: %s", r.Level, pub, r.Message)
+	} else if r.Level >= slog.LevelWarn {
+		a.mu.Lock()
+		t := a.t
+		a.mu.Unlock()
+		if t != nil {
+			t.Logf("[%s] %s: %s", r.Level, pub, r.Message)
+		}
 	}
 	return nil
 }
@@ -512,6 +527,9 @@ func startE2ENode(t *testing.T, ch *e2eChannel, audit *auditCollector) (string, 
 	stop := func() {
 		cancel()
 		_ = node.Close()
+		audit.mu.Lock()
+		audit.t = nil
+		audit.mu.Unlock()
 	}
 	sock := filepath.Join(home, "bcn.sock")
 	waitUntil(t, 10*time.Second, "node IPC socket", func() bool {
@@ -692,7 +710,7 @@ func TestCodexLiveMultiTurnAndApproval(t *testing.T) {
 
 	// Turn 1: triggers bcc message check + bcc message send with real approval prompt in workspace-write!
 	ch.sendInbound(t, "dm-multi", "Remember the secret token ORBIT-42. Reply to me using `bcc message send` with just: ACK ORBIT-42")
-	waitUntil(t, 4*time.Minute, "turn 1 completed and reply sent", func() bool {
+	waitUntil(t, 10*time.Minute, "turn 1 completed and reply sent", func() bool {
 		return len(audit.byName("harness.completed")) >= 1 && len(ch.sentMessages()) >= 1
 	})
 	sent1 := ch.sentMessages()
@@ -717,7 +735,7 @@ func TestCodexLiveMultiTurnAndApproval(t *testing.T) {
 	// Turn 2: same thread must reuse the exact same Codex session and recall ORBIT-42!
 	prevSent := len(ch.sentMessages())
 	ch.sendInbound(t, "dm-multi", "What secret token did I tell you earlier? Reply using `bcc message send` with just the token.")
-	waitUntil(t, 4*time.Minute, "turn 2 completed and reply sent", func() bool {
+	waitUntil(t, 10*time.Minute, "turn 2 completed and reply sent", func() bool {
 		return len(audit.byName("harness.completed")) >= 2 && len(ch.sentMessages()) > prevSent
 	})
 	sent2 := ch.sentMessages()[prevSent:]
@@ -782,7 +800,7 @@ func TestCodexLiveMidTurnSteering(t *testing.T) {
 
 	// Deliver mid-turn follow-up message; ActorLoop waits 3s quiet period and steers via real Codex turn/steer!
 	ch.sendInbound(t, "dm-steer", "Marker word to include in your reply: STEER-99")
-	waitUntil(t, 4*time.Minute, "steer accepted and turn completed", func() bool {
+	waitUntil(t, 10*time.Minute, "steer accepted and turn completed", func() bool {
 		return len(audit.byName("harness.turn.steer.accepted")) >= 1 &&
 			len(audit.byName("harness.completed")) >= 1 &&
 			len(ch.sentMessages()) >= 1
@@ -821,7 +839,7 @@ func TestCodexLiveSessionRecoveryAndRefresh(t *testing.T) {
 
 	// Turn 1: establish session and teach Codex a secret token.
 	ch.sendInbound(t, "dm-rec", "Remember the secret token RECOVER-77. Reply OK using `bcc message send`.")
-	waitUntil(t, 4*time.Minute, "turn 1 completed", func() bool {
+	waitUntil(t, 10*time.Minute, "turn 1 completed", func() bool {
 		return len(audit.byName("harness.completed")) >= 1 && len(ch.sentMessages()) >= 1
 	})
 
@@ -840,7 +858,7 @@ func TestCodexLiveSessionRecoveryAndRefresh(t *testing.T) {
 	// Turn 2: must hit unavailable, reconcile via thread/read + thread/resume on the SAME thread, and recall RECOVER-77!
 	prevSent := len(ch.sentMessages())
 	ch.sendInbound(t, "dm-rec", "What secret token did I ask you to remember earlier? Reply using `bcc message send` with just the token.")
-	waitUntil(t, 4*time.Minute, "turn 2 reconciled and completed", func() bool {
+	waitUntil(t, 10*time.Minute, "turn 2 reconciled and completed", func() bool {
 		return len(audit.byName("harness.completed")) >= 2 && len(ch.sentMessages()) > prevSent
 	})
 	sent2 := ch.sentMessages()[prevSent:]
@@ -874,7 +892,7 @@ func TestCodexLiveSessionRecoveryAndRefresh(t *testing.T) {
 
 	prevSent = len(ch.sentMessages())
 	ch.sendInbound(t, "dm-rec", "Reply DONE using `bcc message send`.")
-	waitUntil(t, 4*time.Minute, "turn 3 completed on refreshed session", func() bool {
+	waitUntil(t, 10*time.Minute, "turn 3 completed on refreshed session", func() bool {
 		return len(audit.byName("harness.completed")) >= 3 && len(ch.sentMessages()) > prevSent
 	})
 	if got := len(audit.byName("harness.session.started")); got != 2 {

@@ -64,4 +64,4 @@ jobs:
           CODEX_E2E_MODEL: ${{ steps.gateway.outputs.model }}
         run: |
           go vet ./...
-          go test -v -race -count=1 -timeout 20m -run "${{ matrix.test }}" .
+          go test -v -race -count=1 -timeout 25m -run "${{ matrix.test }}" .

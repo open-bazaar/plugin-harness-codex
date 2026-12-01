@@ -543,15 +543,22 @@ function TurnStream:start_pump()
 	end)
 end
 
+local function finish_stream(stream)
+	if stream == nil then
+		return
+	end
+	stream.finished = true
+	if stream.connection ~= nil and stream.connection.server ~= nil then
+		stream.connection.server.events:wake()
+	end
+end
+
 function TurnStream:close(timeout_ms)
 	local should_interrupt = not self.finished
 		and self.provider_turn_id ~= nil
 		and self.connection.server ~= nil
 		and not self.connection.server.exited
-	self.finished = true
-	if self.connection.server ~= nil then
-		self.connection.server.events:wake()
-	end
+	finish_stream(self)
 	if should_interrupt then
 		pcall(self.connection.server.request, self.connection.server, "turn/interrupt", {
 			threadId = self.connection.session.provider_thread_id,
@@ -969,9 +976,7 @@ function CodexHarness:reconcile_session(session, turn, stream_id, has_approval, 
 					or expected.provider_turn_id ~= active_turns[1].id then
 					error(errors.app_server("The active Codex turn cannot be reconciled", "state_mismatch"), 0)
 				end
-				if previous ~= nil then
-					previous.finished = true
-				end
+				finish_stream(previous)
 				recovered_stream = new_turn_stream(connection, turn, stream_id, budget, nil)
 				recovered_stream.provider_turn_id = active_turns[1].id
 				connection.stream = recovered_stream
@@ -998,9 +1003,7 @@ function CodexHarness:reconcile_session(session, turn, stream_id, has_approval, 
 					error(errors.app_server("Codex resumed a different provider thread", "state_mismatch"), 0)
 				end
 				connection.model = values.opt(response.model)
-				if previous ~= nil then
-					previous.finished = true
-				end
+				finish_stream(previous)
 				connection.stream = nil
 			else
 				error(errors.protocol("Unsupported Codex thread status: " .. tostring(status)), 0)
@@ -1071,9 +1074,7 @@ function CodexHarness:stop_session(session, timeout_ms)
 	local connection = self.connections[session.id]
 	self.connections[session.id] = nil
 	if connection ~= nil then
-		if connection.stream ~= nil then
-			connection.stream.finished = true
-		end
+		finish_stream(connection.stream)
 		local task = self:close_connection(connection, budget)
 		if task ~= nil then
 			if not task.wait(budget) then
@@ -1153,9 +1154,7 @@ end
 
 function CodexHarness:aclose()
 	for _, connection in pairs(self.connections) do
-		if connection.stream ~= nil then
-			connection.stream.finished = true
-		end
+		finish_stream(connection.stream)
 		self:close_connection(connection, self.shutdown_timeout_ms)
 	end
 	self.connections = {}
