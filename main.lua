@@ -13,14 +13,16 @@ local function current()
 	return harness
 end
 
+local function unwrap(ok, ...)
+	if not ok then
+		error(errors.message((...)), 0)
+	end
+	return ...
+end
+
 local function guard(fn)
 	return function(...)
-		return (function(ok, ...)
-			if not ok then
-				error(errors.message((...)), 0)
-			end
-			return ...
-		end)(pcall(fn, ...))
+		return unwrap(pcall(fn, ...))
 	end
 end
 

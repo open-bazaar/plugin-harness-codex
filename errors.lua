@@ -68,11 +68,6 @@ function errors.failure(err, needs_reconciliation)
 			reason = err.reason
 			code = err.code
 		end
-	elseif type(err) == "string" then
-		if err:find("not found", 1, true) or err:find("executable file not found", 1, true)
-			or err:find("no such file", 1, true) or err:find("permission denied", 1, true) then
-			reason = "unavailable"
-		end
 	end
 	return {
 		reason = reason,

@@ -3,6 +3,10 @@ local bcn = require "bcn"
 
 local values = {}
 
+-- EMPTY is a shared read-only empty table for defaulting missing objects without
+-- allocating. Never write into it.
+values.EMPTY = {}
+
 function values.is_null(v)
 	return v == nil or v == bcn.json.null
 end
@@ -30,29 +34,64 @@ function values.is_int(v)
 	return type(v) == "number" and math.type(v) == "integer"
 end
 
+-- Lua %s whitespace: \t \n \v \f \r and space.
+local function is_space(b)
+	return b == 32 or (b >= 9 and b <= 13)
+end
+
 function values.strip(s)
 	if type(s) ~= "string" then
 		return ""
 	end
-	return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+	local i, j = 1, #s
+	while i <= j and is_space(s:byte(i)) do
+		i = i + 1
+	end
+	while j >= i and is_space(s:byte(j)) do
+		j = j - 1
+	end
+	if i == 1 and j == #s then
+		return s
+	end
+	return s:sub(i, j)
 end
 
+-- split_first is the first whitespace-delimited word of s, or nil.
 function values.split_first(s)
 	if type(s) ~= "string" then
 		return nil
 	end
-	return s:match("^%s*(%S+)")
+	local i, j = s:find("%S+")
+	if i == nil then
+		return nil
+	end
+	if i == 1 and j == #s then
+		return s
+	end
+	return s:sub(i, j)
 end
 
 function values.starts_with(s, prefix)
-	return type(s) == "string" and s:sub(1, #prefix) == prefix
+	return type(s) == "string" and s:find(prefix, 1, true) == 1
 end
 
 function values.join_path(dir, name)
 	local sep = bcn.dirsep or "/"
-	local cleaned = tostring(dir or ""):gsub("[/\\]+$", "")
-	if cleaned == "" then
+	local cleaned = tostring(dir or "")
+	local n = #cleaned
+	local j = n
+	while j > 0 do
+		local b = cleaned:byte(j)
+		if b ~= 47 and b ~= 92 then -- '/' or backslash
+			break
+		end
+		j = j - 1
+	end
+	if j == 0 then
 		return name
+	end
+	if j < n then
+		cleaned = cleaned:sub(1, j)
 	end
 	return cleaned .. sep .. name
 end
@@ -61,17 +100,27 @@ function values.norm_path(p)
 	if type(p) ~= "string" then
 		return ""
 	end
-	local s = p:gsub("\\", "/")
-	while #s > 1 and s:sub(-1) == "/" do
-		s = s:sub(1, -2)
+	local s = p
+	if s:find("\\", 1, true) ~= nil then
+		s = s:gsub("\\", "/")
+	end
+	local n = #s
+	local j = n
+	while j > 1 and s:byte(j) == 47 do
+		j = j - 1
+	end
+	if j < n then
+		s = s:sub(1, j)
 	end
 	return s
 end
 
 function values.copy_shallow(t)
 	local out = {}
-	for k, v in pairs(t or {}) do
-		out[k] = v
+	if t ~= nil then
+		for k, v in pairs(t) do
+			out[k] = v
+		end
 	end
 	return out
 end

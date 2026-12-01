@@ -9,6 +9,8 @@ local values = require "values"
 
 local inspection = {}
 
+local EMPTY = values.EMPTY
+
 local AUTH = {
 	unsupported = "none",
 	notLoggedIn = "signed_out",
@@ -22,6 +24,12 @@ local CONNECTION = {
 	notStarted = "connecting",
 	disabled = "disabled",
 }
+
+local SKILL_SOURCES = { repo = "workspace", user = "personal" }
+
+local function by_tool_name(a, b)
+	return tostring(a.name or "") < tostring(b.name or "")
+end
 
 local function mcp_connection(item)
 	local tools_error = values.opt(item.toolsError)
@@ -116,7 +124,16 @@ local function run_version(workspace, timeout_ms)
 	if exit_code ~= 0 or stdout == "" then
 		return false, nil, stderr ~= "" and stderr or ("codex --version exited (" .. tostring(exit_code) .. ")")
 	end
-	local version = stdout:match("(%S+)%s*$") or stdout
+	-- the version is the last word; stdout is stripped, so it ends in a non-space
+	local i = #stdout
+	while i > 0 do
+		local b = stdout:byte(i)
+		if b == 32 or (b >= 9 and b <= 13) then
+			break
+		end
+		i = i - 1
+	end
+	local version = i == 0 and stdout or stdout:sub(i + 1)
 	return true, version, nil
 end
 
@@ -161,10 +178,10 @@ function inspection.inspect(workspace, timeout_ms)
 			local page = server:request("model/list", {
 				cursor = cursor ~= nil and cursor or bcn.json.null,
 			}, budget)
-			for _, item in ipairs(page.data or {}) do
+			for _, item in ipairs(page.data or EMPTY) do
 				if not item.hidden then
 					local efforts = {}
-					for _, opt_item in ipairs(item.supportedReasoningEfforts or {}) do
+					for _, opt_item in ipairs(item.supportedReasoningEfforts or EMPTY) do
 						efforts[#efforts + 1] = opt_item.reasoningEffort
 					end
 					models[#models + 1] = {
@@ -185,9 +202,8 @@ function inspection.inspect(workspace, timeout_ms)
 		local skills_res = server:request("skills/list", {
 			cwds = { tostring(workspace) },
 		}, budget)
-		local scope_map = { repo = "workspace", user = "personal" }
-		for _, entry in ipairs(skills_res.data or {}) do
-			for _, skill in ipairs(entry.skills or {}) do
+		for _, entry in ipairs(skills_res.data or EMPTY) do
+			for _, skill in ipairs(entry.skills or EMPTY) do
 				if skill.enabled ~= false then
 					local iface = values.opt(skill.interface)
 					local desc = (values.is_table(iface) and values.opt(iface.shortDescription))
@@ -197,11 +213,11 @@ function inspection.inspect(workspace, timeout_ms)
 					skills[#skills + 1] = {
 						name = skill.name,
 						description = desc,
-						source = scope_map[skill.scope] or "system",
+						source = SKILL_SOURCES[skill.scope] or "system",
 					}
 				end
 			end
-			for _, serr in ipairs(entry.errors or {}) do
+			for _, serr in ipairs(entry.errors or EMPTY) do
 				if values.is_table(serr) and values.opt(serr.message) ~= nil then
 					skill_errors[#skill_errors + 1] = tostring(serr.message)
 				end
@@ -213,7 +229,7 @@ function inspection.inspect(workspace, timeout_ms)
 			local page = server:request("mcpServerStatus/list", {
 				cursor = cursor ~= nil and cursor or bcn.json.null,
 			}, budget)
-			for _, item in ipairs(page.data or {}) do
+			for _, item in ipairs(page.data or EMPTY) do
 				local tools = {}
 				if values.is_table(item.tools) then
 					for _, tool in pairs(item.tools) do
@@ -225,9 +241,7 @@ function inspection.inspect(workspace, timeout_ms)
 							}
 						end
 					end
-					table.sort(tools, function(a, b)
-						return tostring(a.name or "") < tostring(b.name or "")
-					end)
+					table.sort(tools, by_tool_name)
 				end
 				servers[#servers + 1] = {
 					name = item.name,

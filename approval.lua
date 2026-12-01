@@ -5,11 +5,15 @@ local values = require "values"
 
 local approval = {}
 
+local EMPTY = values.EMPTY
+
 local COMMAND = "item/commandExecution/requestApproval"
 local FILE = "item/fileChange/requestApproval"
 local ELICITATION = "mcpServer/elicitation/request"
 local PERMISSIONS = "item/permissions/requestApproval"
 local USER_INPUT = "item/tool/requestUserInput"
+
+local EXTRA_SCOPES = { "session", "always" }
 
 local LABELS = {
 	once = "Allow",
@@ -31,7 +35,7 @@ end
 
 function approval.decline(packet)
 	local method = values.opt(packet.method)
-	local params = values.is_table(packet.params) and packet.params or {}
+	local params = values.is_table(packet.params) and packet.params or EMPTY
 	if method == COMMAND or method == FILE then
 		return { decision = "decline" }
 	elseif method == PERMISSIONS then
@@ -55,7 +59,7 @@ end
 
 function approval.interact(packet, session_id, turn_id, agent_address, timeout_ms)
 	local method = values.opt(packet.method)
-	local params = values.is_table(packet.params) and packet.params or {}
+	local params = values.is_table(packet.params) and packet.params or EMPTY
 	local scopes = { "once" }
 	local amendment = nil
 	local action = nil
@@ -114,7 +118,7 @@ function approval.interact(packet, session_id, turn_id, agent_address, timeout_m
 				end
 			end
 		end
-		for _, scope in ipairs({ "session", "always" }) do
+		for _, scope in ipairs(EXTRA_SCOPES) do
 			if labels[LABELS[scope]] then
 				scopes[#scopes + 1] = scope
 			end
@@ -128,7 +132,7 @@ function approval.interact(packet, session_id, turn_id, agent_address, timeout_m
 		action = "mcp_tool_approval"
 		local persist = values.opt(metadata.persist)
 		if values.is_table(persist) then
-			for _, scope in ipairs({ "session", "always" }) do
+			for _, scope in ipairs(EXTRA_SCOPES) do
 				if contains(persist, scope) then
 					scopes[#scopes + 1] = scope
 				end

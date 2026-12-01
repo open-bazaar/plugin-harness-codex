@@ -7,6 +7,24 @@ local values = require "values"
 
 local transport = {}
 
+local EMPTY = values.EMPTY
+
+-- chomp drops one trailing "\n" or "\r\n"; host read_line keeps the newline.
+local function chomp(line)
+	local n = #line
+	local e = n
+	if e > 0 and line:byte(e) == 10 then
+		e = e - 1
+		if e > 0 and line:byte(e) == 13 then
+			e = e - 1
+		end
+	end
+	if e == n then
+		return line
+	end
+	return line:sub(1, e)
+end
+
 -- EventQueue buffers incoming notifications/requests and terminal errors for TurnStream.
 local EventQueue = {}
 EventQueue.__index = EventQueue
@@ -40,7 +58,9 @@ function EventQueue:wake()
 	end
 end
 
-function EventQueue:pop_wait(stop_fn)
+-- pop_wait returns the next item, or nil once stop_fn() is true. state is an
+-- optional reusable { co, waiting } owned by the single waiting coroutine.
+function EventQueue:pop_wait(stop_fn, state)
 	while true do
 		if stop_fn ~= nil and stop_fn() then
 			return nil
@@ -56,7 +76,11 @@ function EventQueue:pop_wait(stop_fn)
 			end
 			return item
 		end
-		local state = { co = coroutine.running(), waiting = true }
+		if state == nil then
+			state = {}
+		end
+		state.co = coroutine.running()
+		state.waiting = true
 		self.waiter = state
 		if state.waiting and self.head > self.tail and not (stop_fn ~= nil and stop_fn()) then
 			bcn.wait(state.co)
@@ -89,8 +113,8 @@ function transport.start(workspace, environment, handler, notify, timeout_ms, so
 		source = source,
 		pending = {}, -- int id -> waiter
 		requests = {}, -- id -> { cancelled = bool }
-		handled = {}, -- "turnId\0id" -> true
-		stderr_tail = {},
+		handled = {}, -- turnId (or "") -> { [id] = true }
+		stderr_last = nil,
 		events = new_event_queue(),
 		sequence = 0,
 		write_queue = bcn.newqueue(),
@@ -130,17 +154,8 @@ function AppServer:wake_io_waiters()
 	end
 end
 
-function AppServer:push_stderr(line)
-	local tail = self.stderr_tail
-	tail[#tail + 1] = line
-	if #tail > 64 then
-		table.remove(tail, 1)
-	end
-end
-
 function AppServer:last_stderr()
-	local n = #self.stderr_tail
-	return n > 0 and self.stderr_tail[n] or nil
+	return self.stderr_last
 end
 
 function AppServer:fail(err)
@@ -306,7 +321,7 @@ local function validate_packet(raw)
 	end
 	local params = values.opt(raw.params)
 	if params == nil then
-		params = {}
+		params = EMPTY
 	elseif not values.is_table(params) then
 		error(errors.protocol("Codex packet params must be an object"), 0)
 	end
@@ -328,7 +343,7 @@ function AppServer:read_loop()
 			if line == nil then
 				break
 			end
-			local data = line:gsub("\r?\n$", "")
+			local data = chomp(line)
 			local dec_ok, decoded = pcall(bcn.json.decode, data)
 			if not dec_ok then
 				if self.source ~= nil then
@@ -350,13 +365,17 @@ function AppServer:read_loop()
 				if not self.closed then
 					local duplicate = false
 					if packet.id ~= nil then
-						local tid = values.opt(packet.params.turnId)
-						local key = tostring(tid or "") .. "\0" .. tostring(packet.id)
-						if self.handled[key] or self.requests[packet.id] ~= nil then
+						local tid = values.opt(packet.params.turnId) or ""
+						local handled = self.handled[tid]
+						if handled == nil then
+							handled = {}
+							self.handled[tid] = handled
+						end
+						if handled[packet.id] or self.requests[packet.id] ~= nil then
 							bcn.log.warning("Ignoring duplicate Codex request %s", tostring(packet.id))
 							duplicate = true
 						else
-							self.handled[key] = true
+							handled[packet.id] = true
 						end
 					end
 					if not duplicate then
@@ -388,7 +407,7 @@ function AppServer:read_loop()
 				if waiter ~= nil and not waiter.done then
 					waiter.done = true
 					if packet.has_error then
-						local err_tbl = values.is_table(packet.error) and packet.error or {}
+						local err_tbl = values.is_table(packet.error) and packet.error or EMPTY
 						local msg = tostring(values.opt(err_tbl.message) or "Codex request failed")
 						waiter.ok = false
 						waiter.err = errors.app_server(msg, "execution", values.opt(err_tbl.code))
@@ -425,8 +444,8 @@ function AppServer:read_errors_loop()
 			if line == nil then
 				break
 			end
-			local trimmed = line:gsub("\r?\n$", "")
-			self:push_stderr(trimmed)
+			local trimmed = chomp(line)
+			self.stderr_last = trimmed
 			bcn.log.debug("Codex app-server stderr: %s", trimmed)
 			if self.source ~= nil then
 				self.source:stderr(line)

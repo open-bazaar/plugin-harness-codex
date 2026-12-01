@@ -5,6 +5,28 @@ local values = require "values"
 
 local source = {}
 
+local EMPTY = values.EMPTY
+
+local EVENT_NAMES = {
+	sent = "harness.source.sent",
+	received = "harness.source.received",
+}
+
+-- bcn.audit.publish encodes context and payload before returning, so these scratch
+-- tables are refilled for every packet instead of allocating new ones.
+local scratch_ctx = {}
+local scratch_payload = { provider = "codex" }
+
+local function fill_ctx(base)
+	for k in pairs(scratch_ctx) do
+		scratch_ctx[k] = nil
+	end
+	for k, v in pairs(base) do
+		scratch_ctx[k] = v
+	end
+	return scratch_ctx
+end
+
 local SourceAudit = {}
 SourceAudit.__index = SourceAudit
 
@@ -15,22 +37,22 @@ function source.new(context)
 		sequence = 0,
 		turn_id = nil,
 		turns = {}, -- provider_turn_id -> host_turn_id
-		requests = {}, -- direction\0id -> context
+		requests = { sent = {}, received = {} }, -- direction -> id -> context
 	}, SourceAudit)
 end
 
-local function req_key(direction, id)
-	return direction .. "\0" .. tostring(id)
-end
-
 function SourceAudit:stderr(data)
-	local ctx = values.copy_shallow(self.context)
+	local ctx = fill_ctx(self.context)
 	ctx.turn_id = self.turn_id
-	bcn.audit.publish("harness.source.stderr", ctx, {
-		provider = "codex",
-		source_id = self.id,
-		data = data,
-	})
+	local payload = scratch_payload
+	payload.source_id = self.id
+	payload.sequence = nil
+	payload.direction = nil
+	payload.data = data
+	payload.occurred_at_ms = nil
+	payload.monotonic_ns = nil
+	bcn.audit.publish("harness.source.stderr", ctx, payload)
+	payload.data = nil
 end
 
 function SourceAudit:publish(data, direction, packet)
@@ -39,8 +61,8 @@ function SourceAudit:publish(data, direction, packet)
 	self.sequence = self.sequence + 1
 	local ctx = self.context
 	if type(packet) == "table" then
-		local params = values.is_table(packet.params) and packet.params or {}
-		local result = values.is_table(packet.result) and packet.result or {}
+		local params = values.is_table(packet.params) and packet.params or EMPTY
+		local result = values.is_table(packet.result) and packet.result or EMPTY
 		local thread = values.opt(params.thread) or values.opt(result.thread)
 		local turn = values.opt(params.turn) or values.opt(result.turn)
 		local provider_session_id = values.opt(params.threadId)
@@ -57,10 +79,10 @@ function SourceAudit:publish(data, direction, packet)
 		local pkt_method = values.opt(packet.method)
 		local pkt_id = values.opt(packet.id)
 		if pkt_method == nil and pkt_id ~= nil then
-			local key = req_key(direction, pkt_id)
-			local saved = self.requests[key]
+			local pending = self.requests[direction]
+			local saved = pending[pkt_id]
 			if saved ~= nil then
-				self.requests[key] = nil
+				pending[pkt_id] = nil
 				ctx = saved
 			end
 		end
@@ -81,26 +103,31 @@ function SourceAudit:publish(data, direction, packet)
 			self.turns[provider_turn_id] = host_turn_id
 		end
 
-		ctx = values.copy_shallow(ctx)
+		-- a request's context is kept for its reply, so only that case needs its own copy
+		if pkt_method ~= nil and pkt_id ~= nil then
+			ctx = values.copy_shallow(ctx)
+		else
+			ctx = fill_ctx(ctx)
+		end
 		ctx.turn_id = host_turn_id
 		ctx.provider_session_id = provider_session_id or ctx.provider_session_id
 		ctx.provider_turn_id = provider_turn_id or ctx.provider_turn_id
 
 		if pkt_method ~= nil and pkt_id ~= nil then
 			local reply_dir = direction == "sent" and "received" or "sent"
-			self.requests[req_key(reply_dir, pkt_id)] = ctx
+			self.requests[reply_dir][pkt_id] = ctx
 		end
 	end
 
-	bcn.audit.publish("harness.source." .. direction, ctx, {
-		provider = "codex",
-		source_id = self.id,
-		sequence = self.sequence,
-		direction = direction,
-		data = data,
-		occurred_at_ms = occurred_at_ms,
-		monotonic_ns = observed,
-	}, occurred_at_ms)
+	local payload = scratch_payload
+	payload.source_id = self.id
+	payload.sequence = self.sequence
+	payload.direction = direction
+	payload.data = data
+	payload.occurred_at_ms = occurred_at_ms
+	payload.monotonic_ns = observed
+	bcn.audit.publish(EVENT_NAMES[direction], ctx, payload, occurred_at_ms)
+	payload.data = nil
 end
 
 function SourceAudit:closed(returncode)

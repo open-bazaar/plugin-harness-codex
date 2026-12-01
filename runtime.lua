@@ -9,6 +9,10 @@ local values = require "values"
 
 local runtime_mod = {}
 
+local EMPTY = values.EMPTY
+
+local RATE_LIMIT_WINDOWS = { "primary", "secondary" }
+
 local SANDBOX_POLICIES = {
 	["workspace-write"] = "workspace-write",
 	["danger-full-access"] = "danger-full-access",
@@ -91,11 +95,32 @@ local function turn_failure(turn_obj, needs_reconciliation)
 	}
 end
 
+local function map_usage(u)
+	if not values.is_table(u) then
+		error(errors.protocol("Invalid Codex tokenUsage block"), 0)
+	end
+	return {
+		input_tokens = math.max(0, (u.inputTokens or 0) - (u.cachedInputTokens or 0)),
+		cached_input_tokens = u.cachedInputTokens or 0,
+		cache_write_input_tokens = values.opt(u.cacheWriteInputTokens),
+		output_tokens = u.outputTokens or 0,
+		reasoning_output_tokens = values.opt(u.reasoningOutputTokens),
+		total_tokens = u.totalTokens or 0,
+	}
+end
+
+-- ends_with_segment reports whether method's last "/"-separated segment is seg,
+-- where tail is "/" .. seg; it allocates nothing.
+local function ends_with_segment(method, tail)
+	local start = #method - #tail + 1
+	return start > 1 and method:find(tail, start, true) ~= nil
+end
+
 local function build_tool_detail(item, name)
 	local itype = item.type
 	if itype == "commandExecution" then
 		local actions = {}
-		for _, act in ipairs(item.commandActions or {}) do
+		for _, act in ipairs(item.commandActions or EMPTY) do
 			local mapped = COMMAND_ACTIONS[act.type]
 			if mapped == nil then
 				error(errors.protocol("Unsupported Codex commandAction type: " .. tostring(act.type)), 0)
@@ -120,7 +145,7 @@ local function build_tool_detail(item, name)
 		local res = values.opt(item.result)
 		if values.is_table(res) then
 			local texts = {}
-			for _, block in ipairs(res.content or {}) do
+			for _, block in ipairs(res.content or EMPTY) do
 				if values.is_table(block) and block.type == "text" and values.is_string(block.text) then
 					texts[#texts + 1] = block.text
 				end
@@ -138,7 +163,7 @@ local function build_tool_detail(item, name)
 		}
 	elseif itype == "fileChange" then
 		local changes = {}
-		for _, ch in ipairs(item.changes or {}) do
+		for _, ch in ipairs(item.changes or EMPTY) do
 			changes[#changes + 1] = {
 				path = ch.path,
 				kind = ch.kind.type,
@@ -188,7 +213,8 @@ local TurnStream = {}
 TurnStream.__index = TurnStream
 
 local function new_turn_stream(connection, turn, stream_id, timeout_ms, model)
-	return setmetatable({
+	local stream
+	stream = setmetatable({
 		connection = connection,
 		turn = turn,
 		stream_id = stream_id,
@@ -198,12 +224,18 @@ local function new_turn_stream(connection, turn, stream_id, timeout_ms, model)
 		finished = false,
 		initial_error = nil,
 		started_at = {},
+		-- reused across every queue wait of this stream's pump
+		wait_state = {},
+		is_finished = function()
+			return stream.finished
+		end,
 	}, TurnStream)
+	return stream
 end
 
 function TurnStream:output(payload, packet)
-	local params = packet.params or {}
-	local raw = packet.raw or {}
+	local params = packet.params or EMPTY
+	local raw = packet.raw or EMPTY
 	return {
 		session_id = self.turn.session_id,
 		turn_id = self.turn.id,
@@ -223,286 +255,280 @@ function TurnStream:emit(event)
 	bcn.send(self.connection.owner.agent_address, "turn_event", self.stream_id, event)
 end
 
-function TurnStream:next_event()
-	if self.finished then
-		return nil
+-- read_event is the body of next_event, run under pcall.
+function TurnStream:read_event()
+	if self.initial_error ~= nil then
+		local err = self.initial_error
+		self.initial_error = nil
+		self.finished = true
+		return {
+			session_id = self.turn.session_id,
+			turn_id = self.turn.id,
+			payload = {
+				type = "failed",
+				event_name = "codex.turn.start.unknown",
+				failure = errors.failure(err, true),
+			},
+			provider = "codex",
+			provider_event = "turn/start",
+			provider_session_id = self.connection.session.provider_thread_id,
+		}
 	end
-	local ok, event = pcall(function()
-		if self.initial_error ~= nil then
-			local err = self.initial_error
-			self.initial_error = nil
-			self.finished = true
-			return {
-				session_id = self.turn.session_id,
-				turn_id = self.turn.id,
-				payload = {
-					type = "failed",
-					event_name = "codex.turn.start.unknown",
-					failure = errors.failure(err, true),
-				},
-				provider = "codex",
-				provider_event = "turn/start",
-				provider_session_id = self.connection.session.provider_thread_id,
-			}
-		end
-		if self.model ~= nil then
-			local model = self.model
-			self.model = nil
-			return {
-				session_id = self.turn.session_id,
-				turn_id = self.turn.id,
-				payload = { type = "model.updated", model = model },
-				provider = "codex",
-				provider_event = "turn/start",
-				provider_session_id = self.connection.session.provider_thread_id,
-				provider_turn_id = self.provider_turn_id,
-			}
-		end
+	if self.model ~= nil then
+		local model = self.model
+		self.model = nil
+		return {
+			session_id = self.turn.session_id,
+			turn_id = self.turn.id,
+			payload = { type = "model.updated", model = model },
+			provider = "codex",
+			provider_event = "turn/start",
+			provider_session_id = self.connection.session.provider_thread_id,
+			provider_turn_id = self.provider_turn_id,
+		}
+	end
 
-		while not self.finished do
-			local packet = self.connection.server.events:pop_wait(function()
-				return self.finished
-			end)
-			if packet == nil then
-				return nil
-			end
-			if packet.__transport_error ~= nil then
-				error(packet.__transport_error, 0)
-			end
-			local params = packet.params or {}
-			if values.opt(params.threadId) == self.connection.session.provider_thread_id then
-				local turn_obj = values.opt(params.turn)
-				local provider_turn_id = values.opt(params.turnId)
-					or (values.is_table(turn_obj) and values.opt(turn_obj.id) or nil)
-				local skip = false
-				if provider_turn_id ~= nil then
-					if self.provider_turn_id ~= nil and provider_turn_id ~= self.provider_turn_id then
-						skip = true
-					else
-						self.provider_turn_id = provider_turn_id
-						self.connection.owner.turns[self.turn.session_id] = {
+	while not self.finished do
+		local packet = self.connection.server.events:pop_wait(self.is_finished, self.wait_state)
+		if packet == nil then
+			return nil
+		end
+		if packet.__transport_error ~= nil then
+			error(packet.__transport_error, 0)
+		end
+		local params = packet.params or EMPTY
+		if values.opt(params.threadId) == self.connection.session.provider_thread_id then
+			local turn_obj = values.opt(params.turn)
+			local provider_turn_id = values.opt(params.turnId)
+				or (values.is_table(turn_obj) and values.opt(turn_obj.id) or nil)
+			local skip = false
+			if provider_turn_id ~= nil then
+				if self.provider_turn_id ~= nil and provider_turn_id ~= self.provider_turn_id then
+					skip = true
+				else
+					self.provider_turn_id = provider_turn_id
+					local turns = self.connection.owner.turns
+					local current = turns[self.turn.session_id]
+					if current == nil
+						or current.host_turn_id ~= self.turn.id
+						or current.provider_turn_id ~= provider_turn_id then
+						turns[self.turn.session_id] = {
 							host_turn_id = self.turn.id,
 							provider_turn_id = provider_turn_id,
 						}
 					end
 				end
-				if not skip then
-					local method = packet.method
-					if method == "turn/started" then
-						return self:output({ type = "started", event_name = "codex.turn.started" }, packet)
-					elseif method == "turn/completed" then
-						self.finished = true
-						local t = params.turn
-						local terminal = turn_failure(t, true)
-						local metadata = {
-							status = t.status,
-							error = values.strip_nulls(t.error),
-						}
-						if terminal == nil then
-							return self:output({
-								type = "completed",
-								event_name = "codex.turn.completed",
-								metadata = metadata,
-							}, packet)
-						end
+			end
+			if not skip then
+				local method = packet.method
+				if method == "turn/started" then
+					return self:output({ type = "started", event_name = "codex.turn.started" }, packet)
+				elseif method == "turn/completed" then
+					self.finished = true
+					local t = params.turn
+					local terminal = turn_failure(t, true)
+					local metadata = {
+						status = t.status,
+						error = values.strip_nulls(t.error),
+					}
+					if terminal == nil then
 						return self:output({
-							type = "failed",
-							event_name = "codex.turn.failed",
-							failure = terminal,
+							type = "completed",
+							event_name = "codex.turn.completed",
 							metadata = metadata,
 						}, packet)
-					elseif DELTA_METHODS[method] ~= nil then
-						local spec = DELTA_METHODS[method]
-						if not values.is_string(params.delta) then
-							error(errors.protocol(method .. " requires string delta"), 0)
+					end
+					return self:output({
+						type = "failed",
+						event_name = "codex.turn.failed",
+						failure = terminal,
+						metadata = metadata,
+					}, packet)
+				elseif DELTA_METHODS[method] ~= nil then
+					local spec = DELTA_METHODS[method]
+					if not values.is_string(params.delta) then
+						error(errors.protocol(method .. " requires string delta"), 0)
+					end
+					local idx = spec.index_key ~= nil and values.opt(params[spec.index_key]) or nil
+					if not values.is_int(idx) then
+						idx = nil
+					end
+					return self:output({
+						type = "content.delta",
+						kind = spec.kind,
+						text = params.delta,
+						index = idx,
+					}, packet)
+				elseif method == "item/started" or method == "item/completed" then
+					local item = values.opt(params.item)
+					if not values.is_table(item) or not values.is_string(item.type) then
+						error(errors.protocol(method .. " requires item object with type"), 0)
+					end
+					if not IGNORED_ITEMS[item.type] and values.is_string(item.id) and item.id ~= "" then
+						local ts_key = method == "item/started" and "startedAtMs" or "completedAtMs"
+						local ts_val = values.opt(params[ts_key])
+						if not values.is_int(ts_val) then
+							error(errors.protocol("item lifecycle requires " .. ts_key), 0)
 						end
-						local idx = spec.index_key ~= nil and values.opt(params[spec.index_key]) or nil
-						if not values.is_int(idx) then
-							idx = nil
+						if item.type == "contextCompaction" then
+							return self:output({
+								type = method == "item/started"
+									and "context.compaction.started"
+									or "context.compaction.completed",
+								compaction_id = item.id,
+							}, packet)
 						end
-						return self:output({
-							type = "content.delta",
-							kind = spec.kind,
-							text = params.delta,
-							index = idx,
-						}, packet)
-					elseif method == "item/started" or method == "item/completed" then
-						local item = values.opt(params.item)
-						if not values.is_table(item) or not values.is_string(item.type) then
-							error(errors.protocol(method .. " requires item object with type"), 0)
+						local name = values.opt(item.tool) or values.opt(item.name)
+						if values.opt(item.server) ~= nil and values.opt(item.tool) ~= nil then
+							name = tostring(item.server) .. "/" .. tostring(item.tool)
 						end
-						if not IGNORED_ITEMS[item.type] and values.is_string(item.id) and item.id ~= "" then
-							local ts_key = method == "item/started" and "startedAtMs" or "completedAtMs"
-							local ts_val = values.opt(params[ts_key])
-							if not values.is_int(ts_val) then
-								error(errors.protocol("item lifecycle requires " .. ts_key), 0)
-							end
-							if item.type == "contextCompaction" then
-								return self:output({
-									type = method == "item/started"
-										and "context.compaction.started"
-										or "context.compaction.completed",
-									compaction_id = item.id,
-								}, packet)
-							end
-							local name = values.opt(item.tool) or values.opt(item.name)
-							if values.opt(item.server) ~= nil and values.opt(item.tool) ~= nil then
-								name = tostring(item.server) .. "/" .. tostring(item.tool)
-							end
-							if (name == nil or name == "") and values.is_string(item.command) then
-								name = values.split_first(item.command)
-							end
-							if name == nil or name == "" then
-								name = TOOL_TYPE_NAMES[item.type] or "tool"
-							end
-							local detail = build_tool_detail(item, name)
-							local started = (method == "item/started")
-							local duration_ms = nil
-							if started then
-								self.started_at[item.id] = ts_val
-							else
-								local started_at = self.started_at[item.id]
-								self.started_at[item.id] = nil
-								duration_ms = values.opt(item.durationMs)
-								if duration_ms == nil and started_at ~= nil then
-									duration_ms = ts_val - started_at
-								end
-							end
-							local call = {
-								call_id = item.id,
-								name = name,
-								duration_ms = duration_ms,
-								detail = detail,
-							}
-							local item_err = values.opt(item.error)
-							if started then
-								return self:output({ type = "tool.started", call = call }, packet)
-							elseif FAILED_ITEM_STATUSES[values.opt(item.status)] or item_err ~= nil then
-								local err_msg = nil
-								if values.is_table(item_err) then
-									err_msg = values.opt(item_err.message)
-								elseif values.is_string(item_err) then
-									err_msg = item_err
-								end
-								return self:output({
-									type = "tool.failed",
-									call = call,
-									error_message = err_msg,
-								}, packet)
-							else
-								return self:output({ type = "tool.completed", call = call }, packet)
+						if (name == nil or name == "") and values.is_string(item.command) then
+							name = values.split_first(item.command)
+						end
+						if name == nil or name == "" then
+							name = TOOL_TYPE_NAMES[item.type] or "tool"
+						end
+						local detail = build_tool_detail(item, name)
+						local started = (method == "item/started")
+						local duration_ms = nil
+						if started then
+							self.started_at[item.id] = ts_val
+						else
+							local started_at = self.started_at[item.id]
+							self.started_at[item.id] = nil
+							duration_ms = values.opt(item.durationMs)
+							if duration_ms == nil and started_at ~= nil then
+								duration_ms = ts_val - started_at
 							end
 						end
-					elseif method == "item/fileChange/patchUpdated" then
-						local raw_changes = values.opt(params.changes)
-						if not values.is_table(raw_changes) or not values.is_string(params.itemId) then
+						local call = {
+							call_id = item.id,
+							name = name,
+							duration_ms = duration_ms,
+							detail = detail,
+						}
+						local item_err = values.opt(item.error)
+						if started then
+							return self:output({ type = "tool.started", call = call }, packet)
+						elseif FAILED_ITEM_STATUSES[values.opt(item.status)] or item_err ~= nil then
+							local err_msg = nil
+							if values.is_table(item_err) then
+								err_msg = values.opt(item_err.message)
+							elseif values.is_string(item_err) then
+								err_msg = item_err
+							end
+							return self:output({
+								type = "tool.failed",
+								call = call,
+								error_message = err_msg,
+							}, packet)
+						else
+							return self:output({ type = "tool.completed", call = call }, packet)
+						end
+					end
+				elseif method == "item/fileChange/patchUpdated" then
+					local raw_changes = values.opt(params.changes)
+					if not values.is_table(raw_changes) or not values.is_string(params.itemId) then
+						error(errors.protocol("Invalid Codex file change patch"), 0)
+					end
+					local entries = {}
+					for _, ch in ipairs(raw_changes) do
+						if not values.is_table(ch)
+							or not values.is_string(ch.path) or ch.path == ""
+							or not values.is_string(ch.diff)
+							or not values.is_table(ch.kind)
+							or not VALID_PATCH_KINDS[ch.kind.type] then
 							error(errors.protocol("Invalid Codex file change patch"), 0)
 						end
-						local entries = {}
-						for _, ch in ipairs(raw_changes) do
-							if not values.is_table(ch)
-								or not values.is_string(ch.path) or ch.path == ""
-								or not values.is_string(ch.diff)
-								or not values.is_table(ch.kind)
-								or not VALID_PATCH_KINDS[ch.kind.type] then
-								error(errors.protocol("Invalid Codex file change patch"), 0)
-							end
-							entries[#entries + 1] = {
-								path = ch.path,
-								kind = ch.kind.type,
-								patch = ch.diff,
-							}
+						entries[#entries + 1] = {
+							path = ch.path,
+							kind = ch.kind.type,
+							patch = ch.diff,
+						}
+					end
+					return self:output({
+						type = "tool.patch.updated",
+						call_id = params.itemId,
+						changes = bcn.json.array(entries),
+					}, packet)
+				elseif method == "item/commandExecution/terminalInteraction" then
+					if not values.is_string(params.itemId) or not values.is_string(params.stdin) then
+						error(errors.protocol("Invalid Codex terminalInteraction"), 0)
+					end
+					return self:output({
+						type = "tool.interaction",
+						call_id = params.itemId,
+						stdin = params.stdin,
+						process_id = values.opt(params.processId),
+					}, packet)
+				elseif method == "thread/tokenUsage/updated" then
+					local usage = values.opt(params.tokenUsage)
+					if not values.is_table(usage) then
+						error(errors.protocol("thread/tokenUsage/updated missing tokenUsage"), 0)
+					end
+					return self:output({
+						type = "usage.updated",
+						total = map_usage(usage.total),
+						last = map_usage(usage.last),
+						model_context_window = values.opt(usage.modelContextWindow),
+					}, packet)
+				elseif method == "model/rerouted" then
+					if not values.is_string(params.toModel) then
+						error(errors.protocol("model/rerouted missing toModel"), 0)
+					end
+					return self:output({ type = "model.updated", model = params.toModel }, packet)
+				elseif method == "error" then
+					if not values.is_bool(params.willRetry) then
+						error(errors.protocol("params.willRetry must be a bool"), 0)
+					end
+					local metadata = { will_retry = params.willRetry }
+					local err_obj = values.opt(params.error)
+					local info = values.is_table(err_obj) and values.opt(err_obj.codexErrorInfo) or nil
+					if values.is_table(info) then
+						local first_key, count = nil, 0
+						for k in pairs(info) do
+							count = count + 1
+							first_key = k
+						end
+						if count ~= 1 then
+							error(errors.protocol("codexErrorInfo must contain one error type"), 0)
+						end
+						info = first_key
+					end
+					if info ~= nil then
+						metadata.provider_error_type = info
+					end
+					return self:output({
+						type = "started",
+						event_name = "codex.turn.error",
+						metadata = metadata,
+					}, packet)
+				elseif values.starts_with(method, "item/") then
+					local progress = ends_with_segment(method, "/progress")
+					if progress or ends_with_segment(method, "/outputDelta") then
+						local text = progress and params.message or params.delta
+						if not values.is_string(params.itemId) or not values.is_string(text) then
+							error(errors.protocol(method .. " missing itemId or text"), 0)
 						end
 						return self:output({
-							type = "tool.patch.updated",
+							type = "tool.text.delta",
 							call_id = params.itemId,
-							changes = bcn.json.array(entries),
+							kind = progress and "progress" or "output",
+							text = text,
 						}, packet)
-					elseif method == "item/commandExecution/terminalInteraction" then
-						if not values.is_string(params.itemId) or not values.is_string(params.stdin) then
-							error(errors.protocol("Invalid Codex terminalInteraction"), 0)
-						end
-						return self:output({
-							type = "tool.interaction",
-							call_id = params.itemId,
-							stdin = params.stdin,
-							process_id = values.opt(params.processId),
-						}, packet)
-					elseif method == "thread/tokenUsage/updated" then
-						local usage = values.opt(params.tokenUsage)
-						if not values.is_table(usage) then
-							error(errors.protocol("thread/tokenUsage/updated missing tokenUsage"), 0)
-						end
-						local function map_usage(u)
-							if not values.is_table(u) then
-								error(errors.protocol("Invalid Codex tokenUsage block"), 0)
-							end
-							return {
-								input_tokens = math.max(0, (u.inputTokens or 0) - (u.cachedInputTokens or 0)),
-								cached_input_tokens = u.cachedInputTokens or 0,
-								cache_write_input_tokens = values.opt(u.cacheWriteInputTokens),
-								output_tokens = u.outputTokens or 0,
-								reasoning_output_tokens = values.opt(u.reasoningOutputTokens),
-								total_tokens = u.totalTokens or 0,
-							}
-						end
-						return self:output({
-							type = "usage.updated",
-							total = map_usage(usage.total),
-							last = map_usage(usage.last),
-							model_context_window = values.opt(usage.modelContextWindow),
-						}, packet)
-					elseif method == "model/rerouted" then
-						if not values.is_string(params.toModel) then
-							error(errors.protocol("model/rerouted missing toModel"), 0)
-						end
-						return self:output({ type = "model.updated", model = params.toModel }, packet)
-					elseif method == "error" then
-						if not values.is_bool(params.willRetry) then
-							error(errors.protocol("params.willRetry must be a bool"), 0)
-						end
-						local metadata = { will_retry = params.willRetry }
-						local err_obj = values.opt(params.error)
-						local info = values.is_table(err_obj) and values.opt(err_obj.codexErrorInfo) or nil
-						if values.is_table(info) then
-							local first_key, count = nil, 0
-							for k in pairs(info) do
-								count = count + 1
-								first_key = k
-							end
-							if count ~= 1 then
-								error(errors.protocol("codexErrorInfo must contain one error type"), 0)
-							end
-							info = first_key
-						end
-						if info ~= nil then
-							metadata.provider_error_type = info
-						end
-						return self:output({
-							type = "started",
-							event_name = "codex.turn.error",
-							metadata = metadata,
-						}, packet)
-					elseif values.starts_with(method, "item/") then
-						local suffix = method:match("([^/]+)$")
-						if suffix == "progress" or suffix == "outputDelta" then
-							local text = suffix == "progress" and params.message or params.delta
-							if not values.is_string(params.itemId) or not values.is_string(text) then
-								error(errors.protocol(method .. " missing itemId or text"), 0)
-							end
-							return self:output({
-								type = "tool.text.delta",
-								call_id = params.itemId,
-								kind = suffix == "progress" and "progress" or "output",
-								text = text,
-							}, packet)
-						end
 					end
 				end
 			end
 		end
+	end
+	return nil
+end
+
+function TurnStream:next_event()
+	if self.finished then
 		return nil
-	end)
+	end
+	local ok, event = pcall(self.read_event, self)
 	if ok then
 		return event
 	end
@@ -769,7 +795,7 @@ function CodexHarness:start_session(request, timeout_ms)
 			error(errors.protocol("Unsupported sandbox policy: " .. tostring(request.sandbox_policy)), 0)
 		end
 		local instructions = {}
-		for _, item in ipairs(request.instructions or {}) do
+		for _, item in ipairs(request.instructions or EMPTY) do
 			instructions[#instructions + 1] = tostring(item)
 		end
 		local result = connection.server:request("thread/start", {
@@ -822,7 +848,7 @@ function CodexHarness:start_turn(session, turn, stream_id, timeout_ms)
 	self.turns[session.id] = nil
 
 	local inputs = { { type = "text", text = turn.input_text } }
-	for _, att in ipairs(turn.attachments or {}) do
+	for _, att in ipairs(turn.attachments or EMPTY) do
 		local mt = values.opt(att.media_type) or ""
 		if values.starts_with(mt, "image/") then
 			inputs[#inputs + 1] = { type = "localImage", path = tostring(att.path) }
@@ -962,7 +988,7 @@ function CodexHarness:reconcile_session(session, turn, stream_id, has_approval, 
 			local recovered_stream = nil
 			if status == "active" then
 				local active_turns = {}
-				for _, item in ipairs(thread.turns or {}) do
+				for _, item in ipairs(thread.turns or EMPTY) do
 					if values.is_table(item) and item.status == "inProgress" then
 						active_turns[#active_turns + 1] = item
 					end
@@ -987,7 +1013,7 @@ function CodexHarness:reconcile_session(session, turn, stream_id, has_approval, 
 				recovered_stream:start_pump()
 			elseif status == "idle" or status == "notLoaded" then
 				local instructions = {}
-				for _, item in ipairs(connection.request.instructions or {}) do
+				for _, item in ipairs(connection.request.instructions or EMPTY) do
 					instructions[#instructions + 1] = tostring(item)
 				end
 				local response = connection.server:request("thread/resume", {
@@ -1130,7 +1156,7 @@ function CodexHarness:read_quota(timeout_ms)
 	local windows = {}
 	for _, bucket in ipairs(buckets) do
 		local bucket_name = values.opt(bucket.limitName) or values.opt(bucket.normalModelSlug)
-		for _, wkey in ipairs({ "primary", "secondary" }) do
+		for _, wkey in ipairs(RATE_LIMIT_WINDOWS) do
 			local win = values.opt(bucket[wkey])
 			if values.is_table(win) and values.is_int(values.opt(win.usedPercent)) then
 				local resets = values.opt(win.resetsAt)
