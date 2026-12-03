@@ -428,6 +428,13 @@ function AppServer:read_errors_loop()
 	self:wake_io_waiters()
 end
 
+function AppServer:close_source(code)
+	if self.source ~= nil and not self.source_closed then
+		self.source_closed = true
+		pcall(self.source.closed, self.source, code)
+	end
+end
+
 function AppServer:watch_loop()
 	local ok, code = pcall(self.proc.wait, self.proc)
 	if not ok then
@@ -451,6 +458,7 @@ function AppServer:watch_loop()
 			end
 		end
 	end
+	self:close_source(code)
 	local msg = "Codex app-server exited (" .. tostring(code) .. ")"
 	local tail = self:last_stderr()
 	if tail ~= nil and tail ~= "" then
@@ -538,10 +546,7 @@ function AppServer:close(timeout_ms, wait)
 				end
 			end)
 			self:fail(errors.unavailable("Codex app-server was closed"))
-			if self.source ~= nil and not self.source_closed then
-				self.source_closed = true
-				pcall(self.source.closed, self.source, self.exit_code)
-			end
+			self:close_source(self.exit_code)
 			self.close_done = true
 			local waiters = self.close_waiters
 			self.close_waiters = {}
