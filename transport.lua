@@ -182,6 +182,31 @@ function AppServer:initialize(timeout_ms)
 	return result
 end
 
+local function write_locked(self, packet)
+	if self.error ~= nil then
+		error(self.error, 0)
+	end
+	if self.closed or self.exited then
+		error(errors.unavailable("Codex app-server is no longer running"), 0)
+	end
+	local data = bcn.json.encode(packet)
+	local ok, err = pcall(self.proc.write_line, self.proc, data)
+	if ok then
+		if self.source ~= nil then
+			self.source:publish(data, "sent", packet)
+		end
+		return
+	end
+	local msg = "Codex app-server exited (" .. tostring(self.exit_code) .. ")"
+	local tail = self:last_stderr()
+	if tail ~= nil and tail ~= "" then
+		msg = msg .. ": " .. tail
+	elseif err ~= nil then
+		msg = msg .. ": " .. errors.message(err)
+	end
+	error(errors.unavailable(msg, self.exit_code or errors.io_code(err)), 0)
+end
+
 function AppServer:write(packet)
 	if self.error ~= nil then
 		error(self.error, 0)
@@ -189,30 +214,7 @@ function AppServer:write(packet)
 	if self.closed or self.exited then
 		error(errors.unavailable("Codex app-server is no longer running"), 0)
 	end
-	return self.write_queue(function()
-		if self.error ~= nil then
-			error(self.error, 0)
-		end
-		if self.closed or self.exited then
-			error(errors.unavailable("Codex app-server is no longer running"), 0)
-		end
-		local data = bcn.json.encode(packet)
-		local ok, err = pcall(self.proc.write, self.proc, data .. "\n")
-		if ok then
-			if self.source ~= nil then
-				self.source:publish(data, "sent", packet)
-			end
-			return
-		end
-		local msg = "Codex app-server exited (" .. tostring(self.exit_code) .. ")"
-		local tail = self:last_stderr()
-		if tail ~= nil and tail ~= "" then
-			msg = msg .. ": " .. tail
-		elseif err ~= nil then
-			msg = msg .. ": " .. errors.message(err)
-		end
-		error(errors.unavailable(msg, self.exit_code or errors.io_code(err)), 0)
-	end)
+	return self.write_queue(write_locked, self, packet)
 end
 
 function AppServer:request(method, params, timeout_ms)

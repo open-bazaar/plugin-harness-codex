@@ -151,7 +151,7 @@ function approval.interact(packet, session_id, turn_id, agent_address, timeout_m
 		session_id = session_id,
 		turn_id = turn_id,
 		action = action,
-		details = bcn.json.strip_nulls(params) or {},
+		details = bcn.json.strip_nulls(params),
 		allowed_scopes = bcn.json.array(scopes),
 		created_at_ms = values.opt(params.startedAtMs),
 	}

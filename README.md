@@ -4,7 +4,7 @@ Run your Bazaar Compute agents on the [OpenAI Codex CLI](https://github.com/open
 
 ## Requirements
 
-- Bazaar Compute (`bcn`) 0.4
+- Bazaar Compute (`bcn`)
 - Codex CLI, installed and signed in:
 
   ```sh

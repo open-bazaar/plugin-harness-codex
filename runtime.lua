@@ -1,4 +1,4 @@
--- Implement the public 0.4 Harness contract with session-owned Codex app-server
+-- Implement the public Harness contract with session-owned Codex app-server
 -- processes.
 local bcn = require "bcn"
 local approval = require "approval"
@@ -110,14 +110,9 @@ local function first_word(s)
 	if start == nil then
 		return nil
 	end
-	local n = #s
-	local i = start + 1
-	while i <= n do
-		local b = s:byte(i)
-		if (b < 0x80 or b >= 0xC0) and bcn.text.is_space_at(s, i) then
-			return s:sub(start, i - 1)
-		end
-		i = i + 1
+	local stop = bcn.text.first_space(s, start)
+	if stop ~= nil then
+		return s:sub(start, stop - 1)
 	end
 	return start == 1 and s or s:sub(start)
 end
@@ -126,12 +121,7 @@ local function join_instructions(items)
 	if not values.is_table(items) or #items == 0 then
 		return ""
 	end
-	local n = #items
-	local out = table.create(n)
-	for i = 1, n do
-		out[i] = tostring(items[i])
-	end
-	return table.concat(out, "\n\n")
+	return table.concat(items, "\n\n")
 end
 
 local function map_usage(u)
@@ -286,7 +276,6 @@ function TurnStream:output(payload, packet, params)
 		occurred_at_ms = values.opt(params.completedAtMs)
 			or values.opt(params.startedAtMs)
 			or values.opt(packet.emittedAtMs),
-		raw = bcn.json.strip_nulls(packet),
 	}
 end
 
@@ -529,12 +518,8 @@ function TurnStream:read_event()
 					local err_obj = params.error
 					local info = values.is_table(err_obj) and values.opt(err_obj.codexErrorInfo) or nil
 					if values.is_table(info) then
-						local first_key, count = nil, 0
-						for k in pairs(info) do
-							count = count + 1
-							first_key = k
-						end
-						if count ~= 1 then
+						local first_key = next(info)
+						if first_key == nil or next(info, first_key) ~= nil then
 							error(errors.protocol("codexErrorInfo must contain one error type"), 0)
 						end
 						info = first_key
