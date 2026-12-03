@@ -7,6 +7,10 @@ local source = {}
 
 local EMPTY = values.EMPTY
 
+local PROVIDER <const> = "codex"
+local EVENT_STDERR <const> = "harness.source.stderr"
+local EVENT_CLOSED <const> = "harness.source.closed"
+
 local EVENT_NAMES = {
 	sent = "harness.source.sent",
 	received = "harness.source.received",
@@ -15,7 +19,7 @@ local EVENT_NAMES = {
 -- bcn.audit.publish encodes context and payload before returning, so these scratch
 -- tables are refilled for every packet instead of allocating new ones.
 local scratch_ctx = {}
-local scratch_payload = { provider = "codex" }
+local scratch_payload = { provider = PROVIDER }
 
 local function fill_ctx(base)
 	for k in pairs(scratch_ctx) do
@@ -51,17 +55,17 @@ function SourceAudit:stderr(data)
 	payload.data = data
 	payload.occurred_at_ms = nil
 	payload.monotonic_ns = nil
-	bcn.audit.publish("harness.source.stderr", ctx, payload)
+	bcn.audit.publish(EVENT_STDERR, ctx, payload)
 	payload.data = nil
 end
 
-function SourceAudit:publish(data, direction, packet)
+function SourceAudit:publish(data, direction, packet, known_id, known_method, known_params)
 	local occurred_at_ms = bcn.now()
 	local observed = bcn.monotonic_ns()
 	self.sequence = self.sequence + 1
 	local ctx = self.context
 	if type(packet) == "table" then
-		local params = values.is_table(packet.params) and packet.params or EMPTY
+		local params = known_params or (values.is_table(packet.params) and packet.params or EMPTY)
 		local result = values.is_table(packet.result) and packet.result or EMPTY
 		local thread = values.opt(params.thread) or values.opt(result.thread)
 		local turn = values.opt(params.turn) or values.opt(result.turn)
@@ -71,13 +75,15 @@ function SourceAudit:publish(data, direction, packet)
 			or (values.is_table(turn) and values.opt(turn.id) or nil)
 
 		if provider_session_id ~= nil and self.context.provider_session_id == nil then
-			self.context = values.copy_shallow(self.context)
 			self.context.provider_session_id = provider_session_id
-			ctx = self.context
 		end
 
-		local pkt_method = values.opt(packet.method)
-		local pkt_id = values.opt(packet.id)
+		local pkt_method = known_method
+		local pkt_id = known_id
+		if known_params == nil then
+			pkt_method = values.opt(packet.method)
+			pkt_id = values.opt(packet.id)
+		end
 		if pkt_method == nil and pkt_id ~= nil then
 			local pending = self.requests[direction]
 			local saved = pending[pkt_id]
@@ -131,7 +137,7 @@ function SourceAudit:publish(data, direction, packet)
 end
 
 function SourceAudit:closed(returncode)
-	bcn.audit.publish("harness.source.closed", self.context, {
+	bcn.audit.publish(EVENT_CLOSED, self.context, {
 		source_id = self.id,
 		sequence = self.sequence,
 		returncode = returncode,

@@ -19,8 +19,6 @@ jobs:
     uses: open-bazaar/test-bazaar-plugin/.github/workflows/harness-ci.yml@v0
     with:
       ref: ${{ inputs.ref || github.sha }}
-      # The Codex host support is still in the 0.4 stack (Task 11); move back to 0.4 once it lands.
-      bcn-ref: feat/0.4-task-11-actorloop-codex
       setup-cli-script: |
         npm install --global @openai/codex@latest
         codex --version

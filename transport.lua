@@ -9,6 +9,13 @@ local transport = {}
 
 local EMPTY = values.EMPTY
 
+local DEFAULT_TIMEOUT_MS <const> = 60000
+local FORCE_CLOSE_WAIT_MS <const> = 500
+local CLIENT_NAME <const> = "bazaar_contrib_codex"
+local JSONRPC_INTERNAL_ERROR <const> = -32603
+
+local APP_SERVER_ARGS = { "app-server", "--listen", "stdio://" }
+
 -- EventQueue buffers incoming notifications/requests and terminal errors for TurnStream.
 local EventQueue = {}
 EventQueue.__index = EventQueue
@@ -82,7 +89,7 @@ AppServer.__index = AppServer
 function transport.start(workspace, environment, handler, notify, timeout_ms, source)
 	local ok, proc = pcall(process.spawn, {
 		command = "codex",
-		args = { "app-server", "--listen", "stdio://" },
+		args = APP_SERVER_ARGS,
 		dir = workspace,
 		env = environment or EMPTY,
 		trim_newline = true,
@@ -94,11 +101,11 @@ function transport.start(workspace, environment, handler, notify, timeout_ms, so
 		proc = proc,
 		handler = handler,
 		notify = notify,
-		timeout_ms = values.clamp_timeout_ms(timeout_ms, 60000),
+		timeout_ms = values.clamp_timeout_ms(timeout_ms, DEFAULT_TIMEOUT_MS),
 		source = source,
 		pending = {}, -- int id -> waiter
 		requests = {}, -- id -> { cancelled = bool }
-		handled = {}, -- turnId (or "") -> { [id] = true }
+		handled = {}, -- flat key (turnId\0type(id)\0id) -> true
 		stderr_last = nil,
 		events = new_event_queue(),
 		sequence = 0,
@@ -111,6 +118,7 @@ function transport.start(workspace, environment, handler, notify, timeout_ms, so
 		io_waiters = {},
 		error = nil,
 		closed = false,
+		stdin_closed = false,
 		close_started = false,
 		close_done = false,
 		close_waiters = {},
@@ -133,8 +141,8 @@ function AppServer:wake_io_waiters()
 	if self.reader_done and self.errors_done and #self.io_waiters > 0 then
 		local waiters = self.io_waiters
 		self.io_waiters = {}
-		for _, co in ipairs(waiters) do
-			bcn.wakeup(co)
+		for i = 1, #waiters do
+			bcn.wakeup(waiters[i])
 		end
 	end
 end
@@ -163,11 +171,10 @@ function AppServer:fail(err)
 end
 
 function AppServer:initialize(timeout_ms)
-	local version = (bcn.instance and bcn.instance.version) or "0.4.0-rc.1"
 	local result = self:request("initialize", {
 		clientInfo = {
-			name = "bazaar_contrib_codex",
-			version = version,
+			name = CLIENT_NAME,
+			version = bcn.instance.version,
 		},
 		capabilities = { experimentalApi = true },
 	}, timeout_ms)
@@ -226,24 +233,15 @@ function AppServer:request(method, params, timeout_ms)
 		error(write_err, 0)
 	end
 	if not waiter.done then
-		local budget = values.clamp_timeout_ms(timeout_ms, self.timeout_ms)
+		local budget = timeout_ms ~= nil and timeout_ms or self.timeout_ms
 		waiter.waiting = true
-		local handle = bcn.timeout(budget, function()
-			if not waiter.done then
-				waiter.done = true
-				waiter.ok = false
-				waiter.err = errors.timeout("Codex request timed out: " .. tostring(method))
-				if waiter.waiting then
-					waiter.waiting = false
-					bcn.wakeup(waiter.co)
-				end
-			end
-		end)
-		if waiter.waiting and not waiter.done then
-			bcn.wait(waiter.co)
-		end
+		bcn.sleep(budget, waiter.co)
 		waiter.waiting = false
-		handle.cancel()
+		if not waiter.done then
+			waiter.done = true
+			waiter.ok = false
+			waiter.err = errors.timeout("Codex request timed out: " .. tostring(method))
+		end
 	end
 	self.pending[id] = nil
 	if not waiter.ok then
@@ -255,19 +253,19 @@ function AppServer:request(method, params, timeout_ms)
 	return waiter.value
 end
 
-function AppServer:answer(packet, state)
+function AppServer:answer(packet, id, state)
 	local ok, response = pcall(function()
 		local handled_ok, res = pcall(self.handler, packet)
 		if handled_ok then
-			return { id = packet.id, result = res }
+			return { id = id, result = res }
 		end
-		bcn.log.error("Rejecting Codex request %s: %s", tostring(packet.id), tostring(res))
-		local code = -32603
+		bcn.log.error("Rejecting Codex request %s: %s", tostring(id), tostring(res))
+		local code = JSONRPC_INTERNAL_ERROR
 		if type(res) == "table" and res.kind == "AppServerError" and res.code ~= nil then
 			code = res.code
 		end
 		return {
-			id = packet.id,
+			id = id,
 			error = {
 				code = code,
 				message = errors.message(res),
@@ -275,8 +273,8 @@ function AppServer:answer(packet, state)
 		}
 	end)
 	if state.cancelled or self.closed then
-		if self.requests[packet.id] == state then
-			self.requests[packet.id] = nil
+		if self.requests[id] == state then
+			self.requests[id] = nil
 		end
 		return
 	end
@@ -284,41 +282,33 @@ function AppServer:answer(packet, state)
 		local write_ok, write_err = pcall(self.write, self, response)
 		if not write_ok then
 			bcn.log.error("Could not send the response to Codex request %s: %s",
-				tostring(packet.id), tostring(write_err))
+				tostring(id), tostring(write_err))
 		end
 	end
-	if self.requests[packet.id] == state then
-		self.requests[packet.id] = nil
+	if self.requests[id] == state then
+		self.requests[id] = nil
 	end
 end
 
 local function validate_packet(raw)
 	if not values.is_table(raw) then
-		error(errors.protocol("Codex JSON-RPC packet must be an object"), 0)
+		return nil, nil, nil, "Codex JSON-RPC packet must be an object"
 	end
 	local id = values.opt(raw.id)
 	if id ~= nil and not values.is_int(id) and not values.is_string(id) then
-		error(errors.protocol("Codex packet id must be an integer or string"), 0)
+		return nil, nil, nil, "Codex packet id must be an integer or string"
 	end
 	local method = values.opt(raw.method)
 	if method ~= nil and not values.is_string(method) then
-		error(errors.protocol("Codex packet method must be a string"), 0)
+		return nil, nil, nil, "Codex packet method must be a string"
 	end
 	local params = values.opt(raw.params)
 	if params == nil then
 		params = EMPTY
 	elseif not values.is_table(params) then
-		error(errors.protocol("Codex packet params must be an object"), 0)
+		return nil, nil, nil, "Codex packet params must be an object"
 	end
-	return {
-		id = id,
-		method = method,
-		params = params,
-		result = values.opt(raw.result),
-		has_error = raw.error ~= nil and raw.error ~= bcn.json.null,
-		error = values.opt(raw.error),
-		raw = raw,
-	}
+	return id, method, params, nil
 end
 
 function AppServer:read_loop()
@@ -335,46 +325,42 @@ function AppServer:read_loop()
 				end
 				error(errors.protocol("Invalid Codex JSON: " .. tostring(decoded)), 0)
 			end
-			local val_ok, packet = pcall(validate_packet, decoded)
-			if not val_ok then
+			local id, method, params, val_err = validate_packet(decoded)
+			if val_err ~= nil then
 				if self.source ~= nil then
 					self.source:publish(data, "received", nil)
 				end
-				error(packet, 0)
+				error(errors.protocol(val_err), 0)
 			end
 			if self.source ~= nil then
-				self.source:publish(data, "received", packet)
+				self.source:publish(data, "received", decoded, id, method, params)
 			end
-			if packet.method ~= nil then
+			if method ~= nil then
 				if not self.closed then
 					local duplicate = false
-					if packet.id ~= nil then
-						local tid = values.opt(packet.params.turnId) or ""
-						local handled = self.handled[tid]
-						if handled == nil then
-							handled = {}
-							self.handled[tid] = handled
-						end
-						if handled[packet.id] or self.requests[packet.id] ~= nil then
-							bcn.log.warning("Ignoring duplicate Codex request %s", tostring(packet.id))
+					if id ~= nil then
+						local tid = values.opt(params.turnId)
+						local key = (tid ~= nil and tostring(tid) or "") .. "\0" .. type(id) .. "\0" .. tostring(id)
+						if self.handled[key] or self.requests[id] ~= nil then
+							bcn.log.warning("Ignoring duplicate Codex request %s", tostring(id))
 							duplicate = true
 						else
-							handled[packet.id] = true
+							self.handled[key] = true
 						end
 					end
 					if not duplicate then
 						if self.notify ~= nil then
-							self.notify(packet)
+							self.notify(decoded, method, params)
 						end
-						self.events:push(packet)
-						if packet.id ~= nil and not self.closed then
+						self.events:push(decoded)
+						if id ~= nil and not self.closed then
 							local state = { cancelled = false }
-							self.requests[packet.id] = state
+							self.requests[id] = state
 							bcn.fork(function()
-								self:answer(packet, state)
+								self:answer(decoded, id, state)
 							end)
-						elseif packet.method == "serverRequest/resolved" then
-							local req_id = values.opt(packet.params.requestId)
+						elseif method == "serverRequest/resolved" then
+							local req_id = values.opt(params.requestId)
 							if req_id == nil then
 								error(errors.protocol("serverRequest/resolved missing requestId"), 0)
 							end
@@ -386,18 +372,19 @@ function AppServer:read_loop()
 						end
 					end
 				end
-			elseif values.is_int(packet.id) then
-				local waiter = self.pending[packet.id]
+			elseif values.is_int(id) then
+				local waiter = self.pending[id]
 				if waiter ~= nil and not waiter.done then
 					waiter.done = true
-					if packet.has_error then
-						local err_tbl = values.is_table(packet.error) and packet.error or EMPTY
+					local err_val = values.opt(decoded.error)
+					if err_val ~= nil then
+						local err_tbl = values.is_table(err_val) and err_val or EMPTY
 						local msg = tostring(values.opt(err_tbl.message) or "Codex request failed")
 						waiter.ok = false
 						waiter.err = errors.app_server(msg, "execution", values.opt(err_tbl.code))
 					else
 						waiter.ok = true
-						waiter.value = packet.result
+						waiter.value = values.opt(decoded.result)
 					end
 					if waiter.waiting then
 						waiter.waiting = false
@@ -429,7 +416,9 @@ function AppServer:read_errors_loop()
 				break
 			end
 			self.stderr_last = line
-			bcn.log.debug("Codex app-server stderr: %s", line)
+			if bcn.log.enabled("debug") then
+				bcn.log.debug("Codex app-server stderr: %s", line)
+			end
 			if self.source ~= nil then
 				self.source:stderr(line)
 			end
@@ -454,7 +443,8 @@ function AppServer:watch_loop()
 	if #self.exit_waiters > 0 then
 		local waiters = self.exit_waiters
 		self.exit_waiters = {}
-		for _, w in ipairs(waiters) do
+		for i = 1, #waiters do
+			local w = waiters[i]
 			if w.waiting then
 				w.waiting = false
 				bcn.wakeup(w.co)
@@ -470,51 +460,69 @@ function AppServer:watch_loop()
 end
 
 function AppServer:wait_exit(timeout_ms)
-	if self.exited then
-		return true
-	end
-	local budget = values.clamp_timeout_ms(timeout_ms, 0)
-	if budget <= 0 then
+	if self.exited or timeout_ms <= 0 then
 		return self.exited
 	end
-	local state = { co = coroutine.running(), waiting = true }
+	local co = coroutine.running()
+	local state = { co = co, waiting = true }
 	self.exit_waiters[#self.exit_waiters + 1] = state
-	local handle = bcn.timeout(budget, function()
-		if state.waiting then
-			state.waiting = false
-			bcn.wakeup(state.co)
-		end
-	end)
-	if state.waiting and not self.exited then
-		bcn.wait(state.co)
+	if not self.exited then
+		bcn.sleep(timeout_ms, co)
 	end
 	state.waiting = false
-	handle.cancel()
 	return self.exited
+end
+
+function AppServer:close_stdin()
+	if not self.stdin_closed then
+		self.stdin_closed = true
+		pcall(self.proc.close_stdin, self.proc)
+	end
 end
 
 function AppServer:force_kill()
 	self.closed = true
-	pcall(self.proc.close_stdin, self.proc)
+	self:close_stdin()
 	if not self.exited then
 		pcall(self.proc.kill, self.proc)
 	end
 end
 
-function AppServer:close(timeout_ms)
+function AppServer:wait_close(wait_ms)
+	if self.close_done then
+		return true
+	end
+	if wait_ms ~= nil and wait_ms <= 0 then
+		return false
+	end
+	local co = coroutine.running()
+	local state = { co = co, waiting = true }
+	self.close_waiters[#self.close_waiters + 1] = state
+	if not self.close_done then
+		if wait_ms ~= nil then
+			bcn.sleep(wait_ms, co)
+		else
+			bcn.wait(co)
+		end
+	end
+	state.waiting = false
+	return self.close_done
+end
+
+function AppServer:close(timeout_ms, wait)
 	self.closed = true
+	for _, state in pairs(self.requests) do
+		state.cancelled = true
+	end
+	self.requests = {}
+	local budget = timeout_ms ~= nil and timeout_ms or self.timeout_ms
 	if not self.close_started then
 		self.close_started = true
-		local budget = values.clamp_timeout_ms(timeout_ms, self.timeout_ms)
 		bcn.fork(function()
 			pcall(function()
-				for _, state in pairs(self.requests) do
-					state.cancelled = true
-				end
-				self.requests = {}
-				pcall(self.proc.close_stdin, self.proc)
+				self:close_stdin()
 				local started = bcn.monotonic_ms()
-				local graceful = math.floor(budget * 0.6)
+				local graceful = (budget * 3) // 5
 				if not self:wait_exit(graceful) then
 					if not self.exited then
 						pcall(self.proc.kill, self.proc)
@@ -526,7 +534,7 @@ function AppServer:close(timeout_ms)
 				end
 				if not self.exited then
 					pcall(self.proc.kill, self.proc)
-					self:wait_exit(500)
+					self:wait_exit(FORCE_CLOSE_WAIT_MS)
 				end
 			end)
 			self:fail(errors.unavailable("Codex app-server was closed"))
@@ -537,7 +545,8 @@ function AppServer:close(timeout_ms)
 			self.close_done = true
 			local waiters = self.close_waiters
 			self.close_waiters = {}
-			for _, w in ipairs(waiters) do
+			for i = 1, #waiters do
+				local w = waiters[i]
 				if w.waiting then
 					w.waiting = false
 					bcn.wakeup(w.co)
@@ -545,44 +554,10 @@ function AppServer:close(timeout_ms)
 			end
 		end)
 	end
-	return {
-		done = function()
-			return self.close_done
-		end,
-		force = function()
-			self:force_kill()
-		end,
-		wait = function(wait_ms)
-			if self.close_done then
-				return true
-			end
-			local state = { co = coroutine.running(), waiting = true }
-			self.close_waiters[#self.close_waiters + 1] = state
-			local handle = nil
-			if wait_ms ~= nil then
-				local budget = values.clamp_timeout_ms(wait_ms, 0)
-				handle = bcn.timeout(budget, function()
-					if state.waiting then
-						state.waiting = false
-						bcn.wakeup(state.co)
-					end
-				end)
-			end
-			if state.waiting and not self.close_done then
-				bcn.wait(state.co)
-			end
-			state.waiting = false
-			if handle ~= nil then
-				handle.cancel()
-			end
-			return self.close_done
-		end,
-	}
-end
-
-function AppServer:aclose(timeout_ms)
-	local task = self:close(timeout_ms)
-	task.wait(timeout_ms)
+	if wait ~= false then
+		return self:wait_close(budget)
+	end
+	return self.close_done
 end
 
 return transport

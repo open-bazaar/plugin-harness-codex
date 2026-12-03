@@ -1,0 +1,6 @@
+{
+  "plugin.description": "OpenAI Codex CLI as an agent's harness.",
+  "options.model.description": "Model identifier passed to Codex (optional; uses Codex default when omitted).",
+  "options.effort.description": "Reasoning effort level passed to Codex (optional).",
+  "options.api_key.description": "OpenAI API key passed to Codex as OPENAI_API_KEY; api_key_env names an environment variable holding it instead."
+}

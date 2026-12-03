@@ -1,9 +1,14 @@
 -- Structured Codex error types and HarnessFailure classification.
 local errors = {}
 
+local DEFAULT_MESSAGE <const> = "Codex error"
+local DEFAULT_TIMEOUT_MESSAGE <const> = "Codex request timed out"
+local DEFAULT_PROTOCOL_MESSAGE <const> = "Codex protocol error"
+local DEFAULT_OS_MESSAGE <const> = "Codex OS error"
+
 local error_mt = {
 	__tostring = function(e)
-		return e.message or e.kind or "Codex error"
+		return e.message or e.kind or DEFAULT_MESSAGE
 	end,
 }
 
@@ -25,15 +30,15 @@ function errors.unavailable(message, code)
 end
 
 function errors.timeout(message)
-	return make("TimeoutError", message or "Codex request timed out", "timeout", nil)
+	return make("TimeoutError", message or DEFAULT_TIMEOUT_MESSAGE, "timeout", nil)
 end
 
 function errors.protocol(message)
-	return make("AppServerError", message or "Codex protocol error", "protocol", nil)
+	return make("AppServerError", message or DEFAULT_PROTOCOL_MESSAGE, "protocol", nil)
 end
 
 function errors.os_error(message, code)
-	return make("OSError", message or "Codex OS error", "unavailable", code)
+	return make("OSError", message or DEFAULT_OS_MESSAGE, "unavailable", code)
 end
 
 function errors.is(err, kind)

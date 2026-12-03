@@ -4,6 +4,10 @@ kind = "harness"
 main = "main.lua"
 description = "OpenAI Codex CLI as an agent's harness."
 
+[locales]
+en = "locales/en.json"
+zh-CN = "locales/zh-CN.json"
+
 [permissions]
 exec = ["codex"]
 env = ["api_key"]

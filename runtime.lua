@@ -11,6 +11,19 @@ local runtime_mod = {}
 
 local EMPTY = values.EMPTY
 
+local PROVIDER <const> = "codex"
+local DEFAULT_TURN_TIMEOUT_MS <const> = 600000
+local DEFAULT_STARTUP_TIMEOUT_MS <const> = 60000
+local DEFAULT_STARTUP_TIMEOUT_SEC <const> = 60
+local DEFAULT_SHUTDOWN_TIMEOUT_MS <const> = 5000
+local DEFAULT_SHUTDOWN_TIMEOUT_SEC <const> = 5
+local DEFAULT_RECONCILE_TIMEOUT_MS <const> = 60000
+local DEFAULT_BACKGROUND_TIMEOUT_MS <const> = 60000
+local FORCE_CLOSE_WAIT_MS <const> = 500
+local INIT_ATTEMPTS <const> = 2
+local RECONCILE_ATTEMPTS <const> = 2
+local APPROVAL_POLICY <const> = "on-request"
+
 local RATE_LIMIT_WINDOWS = { "primary", "secondary" }
 
 local SANDBOX_POLICIES = {
@@ -72,13 +85,10 @@ local function turn_failure(turn_obj, needs_reconciliation)
 	if not values.is_table(turn_obj) or not values.is_string(turn_obj.status) then
 		error(errors.protocol("Codex turn missing status"), 0)
 	end
-	local err_obj = values.opt(turn_obj.error)
-	if not values.is_table(err_obj) then
-		err_obj = {}
-	end
 	if turn_obj.status == "completed" then
 		return nil
 	end
+	local err_obj = values.is_table(turn_obj.error) and turn_obj.error or EMPTY
 	local reason, message
 	if turn_obj.status == "failed" then
 		reason = "execution"
@@ -93,6 +103,35 @@ local function turn_failure(turn_obj, needs_reconciliation)
 		needs_reconciliation = (needs_reconciliation == true) and (reason == "protocol"),
 		code = values.opt(err_obj.code),
 	}
+end
+
+local function first_word(s)
+	local start = bcn.text.first_non_space(s)
+	if start == nil then
+		return nil
+	end
+	local n = #s
+	local i = start + 1
+	while i <= n do
+		local b = s:byte(i)
+		if (b < 0x80 or b >= 0xC0) and bcn.text.is_space_at(s, i) then
+			return s:sub(start, i - 1)
+		end
+		i = i + 1
+	end
+	return start == 1 and s or s:sub(start)
+end
+
+local function join_instructions(items)
+	if not values.is_table(items) or #items == 0 then
+		return ""
+	end
+	local n = #items
+	local out = table.create(n)
+	for i = 1, n do
+		out[i] = tostring(items[i])
+	end
+	return table.concat(out, "\n\n")
 end
 
 local function map_usage(u)
@@ -119,8 +158,9 @@ end
 local function build_tool_detail(item, name)
 	local itype = item.type
 	if itype == "commandExecution" then
-		local actions = {}
-		for _, act in ipairs(item.commandActions or EMPTY) do
+		local raw_actions = item.commandActions
+		local actions = table.create(values.is_table(raw_actions) and #raw_actions or 0)
+		for _, act in ipairs(values.is_table(raw_actions) and raw_actions or EMPTY) do
 			local mapped = COMMAND_ACTIONS[act.type]
 			if mapped == nil then
 				error(errors.protocol("Unsupported Codex commandAction type: " .. tostring(act.type)), 0)
@@ -142,10 +182,10 @@ local function build_tool_detail(item, name)
 		}
 	elseif itype == "mcpToolCall" then
 		local res_text = nil
-		local res = values.opt(item.result)
+		local res = item.result
 		if values.is_table(res) then
 			local texts = {}
-			for _, block in ipairs(res.content or EMPTY) do
+			for _, block in ipairs(values.is_table(res.content) and res.content or EMPTY) do
 				if values.is_table(block) and block.type == "text" and values.is_string(block.text) then
 					texts[#texts + 1] = block.text
 				end
@@ -158,12 +198,13 @@ local function build_tool_detail(item, name)
 			kind = "mcp",
 			server = item.server,
 			tool = item.tool,
-			arguments = values.strip_nulls(item.arguments),
+			arguments = bcn.json.strip_nulls(item.arguments),
 			result = res_text,
 		}
 	elseif itype == "fileChange" then
-		local changes = {}
-		for _, ch in ipairs(item.changes or EMPTY) do
+		local raw_changes = item.changes
+		local changes = table.create(values.is_table(raw_changes) and #raw_changes or 0)
+		for _, ch in ipairs(values.is_table(raw_changes) and raw_changes or EMPTY) do
 			changes[#changes + 1] = {
 				path = ch.path,
 				kind = ch.kind.type,
@@ -174,7 +215,7 @@ local function build_tool_detail(item, name)
 			changes = bcn.json.array(changes),
 		}
 	elseif itype == "webSearch" then
-		local act = values.opt(item.action)
+		local act = item.action
 		if values.is_table(act) then
 			if act.type == "search" then
 				return { kind = "web", action = "search", query = values.opt(act.query) }
@@ -204,8 +245,8 @@ local function build_tool_detail(item, name)
 	return {
 		kind = "other",
 		name = name,
-		input = values.strip_nulls(item.arguments),
-		output = values.strip_nulls(output),
+		input = bcn.json.strip_nulls(item.arguments),
+		output = bcn.json.strip_nulls(output),
 	}
 end
 
@@ -233,21 +274,19 @@ local function new_turn_stream(connection, turn, stream_id, timeout_ms, model)
 	return stream
 end
 
-function TurnStream:output(payload, packet)
-	local params = packet.params or EMPTY
-	local raw = packet.raw or EMPTY
+function TurnStream:output(payload, packet, params)
 	return {
 		session_id = self.turn.session_id,
 		turn_id = self.turn.id,
 		payload = payload,
-		provider = "codex",
+		provider = PROVIDER,
 		provider_event = packet.method,
 		provider_session_id = self.connection.session.provider_thread_id,
 		provider_turn_id = self.provider_turn_id,
 		occurred_at_ms = values.opt(params.completedAtMs)
 			or values.opt(params.startedAtMs)
-			or values.opt(raw.emittedAtMs),
-		raw = values.strip_nulls(raw),
+			or values.opt(packet.emittedAtMs),
+		raw = bcn.json.strip_nulls(packet),
 	}
 end
 
@@ -269,7 +308,7 @@ function TurnStream:read_event()
 				event_name = "codex.turn.start.unknown",
 				failure = errors.failure(err, true),
 			},
-			provider = "codex",
+			provider = PROVIDER,
 			provider_event = "turn/start",
 			provider_session_id = self.connection.session.provider_thread_id,
 		}
@@ -281,7 +320,7 @@ function TurnStream:read_event()
 			session_id = self.turn.session_id,
 			turn_id = self.turn.id,
 			payload = { type = "model.updated", model = model },
-			provider = "codex",
+			provider = PROVIDER,
 			provider_event = "turn/start",
 			provider_session_id = self.connection.session.provider_thread_id,
 			provider_turn_id = self.provider_turn_id,
@@ -296,9 +335,12 @@ function TurnStream:read_event()
 		if packet.__transport_error ~= nil then
 			error(packet.__transport_error, 0)
 		end
-		local params = packet.params or EMPTY
+		local params = packet.params
+		if type(params) ~= "table" then
+			params = EMPTY
+		end
 		if values.opt(params.threadId) == self.connection.session.provider_thread_id then
-			local turn_obj = values.opt(params.turn)
+			local turn_obj = params.turn
 			local provider_turn_id = values.opt(params.turnId)
 				or (values.is_table(turn_obj) and values.opt(turn_obj.id) or nil)
 			local skip = false
@@ -321,75 +363,76 @@ function TurnStream:read_event()
 			end
 			if not skip then
 				local method = packet.method
-				if method == "turn/started" then
-					return self:output({ type = "started", event_name = "codex.turn.started" }, packet)
+				local delta_spec = DELTA_METHODS[method]
+				if delta_spec ~= nil then
+					if not values.is_string(params.delta) then
+						error(errors.protocol(method .. " requires string delta"), 0)
+					end
+					local idx = delta_spec.index_key ~= nil and values.opt(params[delta_spec.index_key]) or nil
+					if not values.is_int(idx) then
+						idx = nil
+					end
+					return self:output({
+						type = "content.delta",
+						kind = delta_spec.kind,
+						text = params.delta,
+						index = idx,
+					}, packet, params)
+				elseif method == "turn/started" then
+					return self:output({ type = "started", event_name = "codex.turn.started" }, packet, params)
 				elseif method == "turn/completed" then
 					self.finished = true
 					local t = params.turn
 					local terminal = turn_failure(t, true)
 					local metadata = {
 						status = t.status,
-						error = values.strip_nulls(t.error),
+						error = bcn.json.strip_nulls(t.error),
 					}
 					if terminal == nil then
 						return self:output({
 							type = "completed",
 							event_name = "codex.turn.completed",
 							metadata = metadata,
-						}, packet)
+						}, packet, params)
 					end
 					return self:output({
 						type = "failed",
 						event_name = "codex.turn.failed",
 						failure = terminal,
 						metadata = metadata,
-					}, packet)
-				elseif DELTA_METHODS[method] ~= nil then
-					local spec = DELTA_METHODS[method]
-					if not values.is_string(params.delta) then
-						error(errors.protocol(method .. " requires string delta"), 0)
-					end
-					local idx = spec.index_key ~= nil and values.opt(params[spec.index_key]) or nil
-					if not values.is_int(idx) then
-						idx = nil
-					end
-					return self:output({
-						type = "content.delta",
-						kind = spec.kind,
-						text = params.delta,
-						index = idx,
-					}, packet)
+					}, packet, params)
 				elseif method == "item/started" or method == "item/completed" then
-					local item = values.opt(params.item)
+					local item = params.item
 					if not values.is_table(item) or not values.is_string(item.type) then
 						error(errors.protocol(method .. " requires item object with type"), 0)
 					end
 					if not IGNORED_ITEMS[item.type] and values.is_string(item.id) and item.id ~= "" then
-						local ts_key = method == "item/started" and "startedAtMs" or "completedAtMs"
+						local started = (method == "item/started")
+						local ts_key = started and "startedAtMs" or "completedAtMs"
 						local ts_val = values.opt(params[ts_key])
 						if not values.is_int(ts_val) then
 							error(errors.protocol("item lifecycle requires " .. ts_key), 0)
 						end
 						if item.type == "contextCompaction" then
 							return self:output({
-								type = method == "item/started"
+								type = started
 									and "context.compaction.started"
 									or "context.compaction.completed",
 								compaction_id = item.id,
-							}, packet)
+							}, packet, params)
 						end
-						local name = values.opt(item.tool) or values.opt(item.name)
-						if values.opt(item.server) ~= nil and values.opt(item.tool) ~= nil then
-							name = tostring(item.server) .. "/" .. tostring(item.tool)
+						local tool_name = values.opt(item.tool)
+						local name = tool_name or values.opt(item.name)
+						if values.opt(item.server) ~= nil and tool_name ~= nil then
+							name = tostring(item.server) .. "/" .. tostring(tool_name)
 						end
 						if (name == nil or name == "") and values.is_string(item.command) then
-							name = values.split_first(item.command)
+							name = first_word(item.command)
 						end
 						if name == nil or name == "" then
 							name = TOOL_TYPE_NAMES[item.type] or "tool"
 						end
 						local detail = build_tool_detail(item, name)
-						local started = (method == "item/started")
 						local duration_ms = nil
 						if started then
 							self.started_at[item.id] = ts_val
@@ -409,7 +452,7 @@ function TurnStream:read_event()
 						}
 						local item_err = values.opt(item.error)
 						if started then
-							return self:output({ type = "tool.started", call = call }, packet)
+							return self:output({ type = "tool.started", call = call }, packet, params)
 						elseif FAILED_ITEM_STATUSES[values.opt(item.status)] or item_err ~= nil then
 							local err_msg = nil
 							if values.is_table(item_err) then
@@ -421,18 +464,19 @@ function TurnStream:read_event()
 								type = "tool.failed",
 								call = call,
 								error_message = err_msg,
-							}, packet)
+							}, packet, params)
 						else
-							return self:output({ type = "tool.completed", call = call }, packet)
+							return self:output({ type = "tool.completed", call = call }, packet, params)
 						end
 					end
 				elseif method == "item/fileChange/patchUpdated" then
-					local raw_changes = values.opt(params.changes)
+					local raw_changes = params.changes
 					if not values.is_table(raw_changes) or not values.is_string(params.itemId) then
 						error(errors.protocol("Invalid Codex file change patch"), 0)
 					end
-					local entries = {}
-					for _, ch in ipairs(raw_changes) do
+					local entries = table.create(#raw_changes)
+					for i = 1, #raw_changes do
+						local ch = raw_changes[i]
 						if not values.is_table(ch)
 							or not values.is_string(ch.path) or ch.path == ""
 							or not values.is_string(ch.diff)
@@ -440,7 +484,7 @@ function TurnStream:read_event()
 							or not VALID_PATCH_KINDS[ch.kind.type] then
 							error(errors.protocol("Invalid Codex file change patch"), 0)
 						end
-						entries[#entries + 1] = {
+						entries[i] = {
 							path = ch.path,
 							kind = ch.kind.type,
 							patch = ch.diff,
@@ -450,7 +494,7 @@ function TurnStream:read_event()
 						type = "tool.patch.updated",
 						call_id = params.itemId,
 						changes = bcn.json.array(entries),
-					}, packet)
+					}, packet, params)
 				elseif method == "item/commandExecution/terminalInteraction" then
 					if not values.is_string(params.itemId) or not values.is_string(params.stdin) then
 						error(errors.protocol("Invalid Codex terminalInteraction"), 0)
@@ -460,9 +504,9 @@ function TurnStream:read_event()
 						call_id = params.itemId,
 						stdin = params.stdin,
 						process_id = values.opt(params.processId),
-					}, packet)
+					}, packet, params)
 				elseif method == "thread/tokenUsage/updated" then
-					local usage = values.opt(params.tokenUsage)
+					local usage = params.tokenUsage
 					if not values.is_table(usage) then
 						error(errors.protocol("thread/tokenUsage/updated missing tokenUsage"), 0)
 					end
@@ -471,18 +515,18 @@ function TurnStream:read_event()
 						total = map_usage(usage.total),
 						last = map_usage(usage.last),
 						model_context_window = values.opt(usage.modelContextWindow),
-					}, packet)
+					}, packet, params)
 				elseif method == "model/rerouted" then
 					if not values.is_string(params.toModel) then
 						error(errors.protocol("model/rerouted missing toModel"), 0)
 					end
-					return self:output({ type = "model.updated", model = params.toModel }, packet)
+					return self:output({ type = "model.updated", model = params.toModel }, packet, params)
 				elseif method == "error" then
 					if not values.is_bool(params.willRetry) then
 						error(errors.protocol("params.willRetry must be a bool"), 0)
 					end
 					local metadata = { will_retry = params.willRetry }
-					local err_obj = values.opt(params.error)
+					local err_obj = params.error
 					local info = values.is_table(err_obj) and values.opt(err_obj.codexErrorInfo) or nil
 					if values.is_table(info) then
 						local first_key, count = nil, 0
@@ -502,7 +546,7 @@ function TurnStream:read_event()
 						type = "started",
 						event_name = "codex.turn.error",
 						metadata = metadata,
-					}, packet)
+					}, packet, params)
 				elseif values.starts_with(method, "item/") then
 					local progress = ends_with_segment(method, "/progress")
 					if progress or ends_with_segment(method, "/outputDelta") then
@@ -515,7 +559,7 @@ function TurnStream:read_event()
 							call_id = params.itemId,
 							kind = progress and "progress" or "output",
 							text = text,
-						}, packet)
+						}, packet, params)
 					end
 				end
 			end
@@ -547,7 +591,7 @@ function TurnStream:next_event()
 			event_name = is_protocol and "codex.turn.protocol.unknown" or "codex.turn.transport.unknown",
 			failure = errors.failure(err, true),
 		},
-		provider = "codex",
+		provider = PROVIDER,
 		provider_session_id = self.connection.session.provider_thread_id,
 		provider_turn_id = self.provider_turn_id,
 	}
@@ -589,7 +633,7 @@ function TurnStream:close(timeout_ms)
 		pcall(self.connection.server.request, self.connection.server, "turn/interrupt", {
 			threadId = self.connection.session.provider_thread_id,
 			turnId = self.provider_turn_id,
-		}, values.clamp_timeout_ms(timeout_ms, self.timeout_ms))
+		}, timeout_ms ~= nil and timeout_ms or self.timeout_ms)
 	end
 end
 
@@ -616,11 +660,12 @@ function Connection:answer(packet)
 		bcn.log.warning("No active turn owns Codex request %s", tostring(packet.id))
 		return approval.decline(packet)
 	end
-	if values.opt(packet.params.threadId) ~= self.session.provider_thread_id then
+	local params = values.is_table(packet.params) and packet.params or EMPTY
+	if values.opt(params.threadId) ~= self.session.provider_thread_id then
 		bcn.log.warning("Codex request %s refers to a different thread", tostring(packet.id))
 		return approval.decline(packet)
 	end
-	local provider_turn_id = values.opt(packet.params.turnId)
+	local provider_turn_id = values.opt(params.turnId)
 	if provider_turn_id ~= nil and stream.provider_turn_id ~= nil and provider_turn_id ~= stream.provider_turn_id then
 		bcn.log.warning("Codex request %s refers to a different turn", tostring(packet.id))
 		return approval.decline(packet)
@@ -634,24 +679,26 @@ function Connection:answer(packet)
 	return res
 end
 
-function Connection:notify(packet)
-	if packet.method == "skills/changed" then
+function Connection:notify(packet, method, params)
+	method = method or packet.method
+	if method == "skills/changed" then
 		bcn.send(self.owner.agent_address, "harness_expire", self.session.id)
 		return
 	end
-	if packet.method == "fs/changed" then
-		local watch_id = values.opt(packet.params.watchId)
+	if method == "fs/changed" then
+		params = params or (values.is_table(packet.params) and packet.params or EMPTY)
+		local watch_id = values.opt(params.watchId)
 		local expected = watch_id ~= nil and self.watch_targets[watch_id] or nil
 		if expected == nil then
 			return
 		end
-		local changed = values.opt(packet.params.changedPaths)
+		local changed = params.changedPaths
 		if not values.is_table(changed) then
 			return
 		end
-		local norm_expected = values.norm_path(expected)
-		for _, p in ipairs(changed) do
-			if values.norm_path(p) == norm_expected then
+		for i = 1, #changed do
+			local p = changed[i]
+			if values.is_string(p) and bcn.path.clean(p) == expected then
 				bcn.send(self.owner.agent_address, "harness_expire", self.session.id)
 				return
 			end
@@ -662,8 +709,8 @@ end
 function Connection:watch(startup_ms)
 	assert(self.home ~= nil, "codexHome not initialized")
 	self.watch_targets = {
-		workspace = values.join_path(self.request.workspace, "AGENTS.md"),
-		["codex-home"] = values.join_path(self.home, "AGENTS.md"),
+		workspace = bcn.path.join(self.request.workspace, "AGENTS.md"),
+		["codex-home"] = bcn.path.join(self.home, "AGENTS.md"),
 	}
 	for watch_id, target_path in pairs(self.watch_targets) do
 		local result = self.server:request("fs/watch", {
@@ -671,7 +718,7 @@ function Connection:watch(startup_ms)
 			path = target_path,
 		}, startup_ms)
 		local watched = values.opt(result.path)
-		if not values.is_string(watched) or values.norm_path(watched) ~= values.norm_path(target_path) then
+		if not values.is_string(watched) or bcn.path.clean(watched) ~= target_path then
 			error(errors.protocol("fs/watch returned a different path"), 0)
 		end
 	end
@@ -683,10 +730,10 @@ function Connection:open(timeout_ms)
 		env.OPENAI_API_KEY = self.owner.api_key
 	end
 	local startup_ms = self.owner.startup_timeout_ms
-	for attempt = 1, 2 do
+	for attempt = 1, INIT_ATTEMPTS do
 		self.source = source_mod.new({
 			agent_id = self.owner.input.agent_id,
-			harness = "codex",
+			harness = PROVIDER,
 			session_id = self.request.id,
 			provider_session_id = self.session.provider_thread_id,
 		})
@@ -696,8 +743,8 @@ function Connection:open(timeout_ms)
 			function(packet)
 				return self:answer(packet)
 			end,
-			function(packet)
-				self:notify(packet)
+			function(packet, method, params)
+				self:notify(packet, method, params)
 			end,
 			timeout_ms,
 			self.source
@@ -717,7 +764,7 @@ function Connection:open(timeout_ms)
 		if self.server ~= nil then
 			self.owner:close_connection(self, timeout_ms)
 		end
-		if not errors.is(err, "TimeoutError") or attempt == 2 then
+		if not errors.is(err, "TimeoutError") or attempt == INIT_ATTEMPTS then
 			error(err, 0)
 		end
 		bcn.log.warning("Retrying Codex initialization for session %s after a timeout", tostring(self.session.id))
@@ -728,9 +775,9 @@ local CodexHarness = {}
 CodexHarness.__index = CodexHarness
 
 function runtime_mod.new(input, options)
-	options = options or {}
-	local startup_sec = tonumber(input.startup_timeout) or 60
-	local shutdown_sec = tonumber(input.shutdown_timeout) or 5
+	options = options or EMPTY
+	local startup_sec = tonumber(input.startup_timeout) or DEFAULT_STARTUP_TIMEOUT_SEC
+	local shutdown_sec = tonumber(input.shutdown_timeout) or DEFAULT_SHUTDOWN_TIMEOUT_SEC
 	local model = values.opt(options.model)
 	if model == "" then
 		model = nil
@@ -746,15 +793,15 @@ function runtime_mod.new(input, options)
 	return setmetatable({
 		input = input,
 		agent_address = ".agent." .. input.agent_id,
-		startup_timeout_ms = values.clamp_timeout_ms(startup_sec * 1000, 60000),
-		shutdown_timeout_ms = values.clamp_timeout_ms(shutdown_sec * 1000, 5000),
+		startup_timeout_ms = values.clamp_timeout_ms(startup_sec * 1000, DEFAULT_STARTUP_TIMEOUT_MS),
+		shutdown_timeout_ms = values.clamp_timeout_ms(shutdown_sec * 1000, DEFAULT_SHUTDOWN_TIMEOUT_MS),
 		model = model,
 		effort = effort,
 		api_key = api_key,
 		connections = {}, -- session_id -> Connection
 		sessions = {}, -- session_id -> SessionInput
 		turns = {}, -- session_id -> { host_turn_id, provider_turn_id }
-		closing = {}, -- list of close handles
+		closing = {}, -- list of closing AppServer instances
 	}, CodexHarness)
 end
 
@@ -762,23 +809,33 @@ function CodexHarness:close_connection(connection, timeout_ms)
 	if connection == nil or connection.server == nil then
 		return nil
 	end
-	local task = connection.server:close(timeout_ms)
-	self.closing[#self.closing + 1] = task
-	return task
+	local server = connection.server
+	server:close(timeout_ms, false)
+	self.closing[#self.closing + 1] = server
+	return server
 end
 
 function CodexHarness:prune_closing()
-	local active = {}
-	for _, task in ipairs(self.closing) do
-		if not task.done() then
-			active[#active + 1] = task
+	local closing = self.closing
+	local n = #closing
+	if n == 0 then
+		return
+	end
+	local write = 0
+	for i = 1, n do
+		local server = closing[i]
+		if not server.close_done then
+			write = write + 1
+			closing[write] = server
 		end
 	end
-	self.closing = active
+	for i = write + 1, n do
+		closing[i] = nil
+	end
 end
 
 function CodexHarness:start_session(request, timeout_ms)
-	local budget = values.clamp_timeout_ms(timeout_ms, 600000)
+	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_TURN_TIMEOUT_MS)
 	self.sessions[request.id] = request
 	local previous = self.connections[request.id]
 	self.connections[request.id] = nil
@@ -794,18 +851,14 @@ function CodexHarness:start_session(request, timeout_ms)
 		if sandbox == nil then
 			error(errors.protocol("Unsupported sandbox policy: " .. tostring(request.sandbox_policy)), 0)
 		end
-		local instructions = {}
-		for _, item in ipairs(request.instructions or EMPTY) do
-			instructions[#instructions + 1] = tostring(item)
-		end
 		local result = connection.server:request("thread/start", {
 			cwd = tostring(request.workspace),
 			model = self.model ~= nil and self.model or bcn.json.null,
-			developerInstructions = table.concat(instructions, "\n\n"),
-			approvalPolicy = "on-request",
+			developerInstructions = join_instructions(request.instructions),
+			approvalPolicy = APPROVAL_POLICY,
 			sandbox = sandbox,
 		}, budget)
-		local thread = values.opt(result.thread)
+		local thread = result.thread
 		if not values.is_table(thread) or not values.is_string(thread.id) then
 			error(errors.protocol("Codex thread/start missing thread.id"), 0)
 		end
@@ -832,7 +885,7 @@ function CodexHarness:start_session(request, timeout_ms)
 end
 
 function CodexHarness:start_turn(session, turn, stream_id, timeout_ms)
-	local budget = values.clamp_timeout_ms(timeout_ms, 600000)
+	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_TURN_TIMEOUT_MS)
 	local connection = self.connections[session.id]
 	if connection == nil or connection.server == nil or connection.server.closed or connection.server.exited then
 		return { unavailable = true, message = "The session's Codex app-server has exited" }
@@ -847,13 +900,18 @@ function CodexHarness:start_turn(session, turn, stream_id, timeout_ms)
 	end
 	self.turns[session.id] = nil
 
-	local inputs = { { type = "text", text = turn.input_text } }
-	for _, att in ipairs(turn.attachments or EMPTY) do
-		local mt = values.opt(att.media_type) or ""
-		if values.starts_with(mt, "image/") then
-			inputs[#inputs + 1] = { type = "localImage", path = tostring(att.path) }
-		else
-			inputs[#inputs + 1] = { type = "text", text = "Attached file: " .. tostring(att.path) }
+	local atts = turn.attachments
+	local inputs = table.create(1 + (values.is_table(atts) and #atts or 0))
+	inputs[1] = { type = "text", text = turn.input_text }
+	if values.is_table(atts) then
+		for i = 1, #atts do
+			local att = atts[i]
+			local mt = values.opt(att.media_type) or ""
+			if values.starts_with(mt, "image/") then
+				inputs[#inputs + 1] = { type = "localImage", path = tostring(att.path) }
+			else
+				inputs[#inputs + 1] = { type = "text", text = "Attached file: " .. tostring(att.path) }
+			end
 		end
 	end
 	local sandbox_policy
@@ -874,11 +932,11 @@ function CodexHarness:start_turn(session, turn, stream_id, timeout_ms)
 		cwd = tostring(connection.request.workspace),
 		model = self.model ~= nil and self.model or bcn.json.null,
 		effort = self.effort ~= nil and self.effort or bcn.json.null,
-		approvalPolicy = "on-request",
+		approvalPolicy = APPROVAL_POLICY,
 		sandboxPolicy = sandbox_policy,
 	}, budget)
 	if ok then
-		local t = values.opt(res.turn)
+		local t = res.turn
 		if not values.is_table(t) or not values.is_string(t.id) then
 			stream.initial_error = errors.protocol("Codex turn/start missing turn.id")
 		else
@@ -901,11 +959,14 @@ function CodexHarness:close_turn(session_id, stream_id, timeout_ms)
 	if stream_id ~= nil and connection.stream.stream_id ~= stream_id then
 		return
 	end
-	connection.stream:close(timeout_ms)
+	local budget = timeout_ms ~= nil
+		and values.clamp_timeout_ms(timeout_ms, connection.stream.timeout_ms)
+		or connection.stream.timeout_ms
+	connection.stream:close(budget)
 end
 
 function CodexHarness:steer_turn(session, turn, input_text, timeout_ms)
-	local budget = values.clamp_timeout_ms(timeout_ms, 600000)
+	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_TURN_TIMEOUT_MS)
 	local connection = self.connections[session.id]
 	if connection == nil or connection.stream == nil or connection.stream.finished then
 		return false
@@ -926,7 +987,7 @@ function CodexHarness:steer_turn(session, turn, input_text, timeout_ms)
 end
 
 function CodexHarness:reconcile_session(session, turn, stream_id, has_approval, timeout_ms)
-	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
+	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_RECONCILE_TIMEOUT_MS)
 	if values.opt(session.provider_thread_id) == nil then
 		return {
 			status = "failed",
@@ -955,7 +1016,7 @@ function CodexHarness:reconcile_session(session, turn, stream_id, has_approval, 
 		connection.session = session
 	end
 
-	for attempt = 1, 2 do
+	for attempt = 1, RECONCILE_ATTEMPTS do
 		if connection.server == nil
 			or connection.server.closed
 			or connection.server.exited
@@ -978,17 +1039,17 @@ function CodexHarness:reconcile_session(session, turn, stream_id, has_approval, 
 				threadId = session.provider_thread_id,
 				includeTurns = true,
 			}, budget)
-			local thread = values.opt(result.thread)
+			local thread = result.thread
 			if not values.is_table(thread) or thread.id ~= session.provider_thread_id then
 				error(errors.app_server("Codex returned a different provider thread", "state_mismatch"), 0)
 			end
 			local previous = connection.stream
-			local status_obj = values.opt(thread.status)
+			local status_obj = thread.status
 			local status = values.is_table(status_obj) and values.opt(status_obj.type) or nil
 			local recovered_stream = nil
 			if status == "active" then
 				local active_turns = {}
-				for _, item in ipairs(thread.turns or EMPTY) do
+				for _, item in ipairs(values.is_table(thread.turns) and thread.turns or EMPTY) do
 					if values.is_table(item) and item.status == "inProgress" then
 						active_turns[#active_turns + 1] = item
 					end
@@ -1012,19 +1073,15 @@ function CodexHarness:reconcile_session(session, turn, stream_id, has_approval, 
 				end
 				recovered_stream:start_pump()
 			elseif status == "idle" or status == "notLoaded" then
-				local instructions = {}
-				for _, item in ipairs(connection.request.instructions or EMPTY) do
-					instructions[#instructions + 1] = tostring(item)
-				end
 				local response = connection.server:request("thread/resume", {
 					threadId = session.provider_thread_id,
 					cwd = tostring(connection.request.workspace),
 					model = self.model ~= nil and self.model or bcn.json.null,
-					developerInstructions = table.concat(instructions, "\n\n"),
-					approvalPolicy = "on-request",
+					developerInstructions = join_instructions(connection.request.instructions),
+					approvalPolicy = APPROVAL_POLICY,
 					sandbox = SANDBOX_POLICIES[connection.request.sandbox_policy],
 				}, budget)
-				local resumed = values.opt(response.thread)
+				local resumed = response.thread
 				if not values.is_table(resumed) or resumed.id ~= session.provider_thread_id then
 					error(errors.app_server("Codex resumed a different provider thread", "state_mismatch"), 0)
 				end
@@ -1052,7 +1109,7 @@ function CodexHarness:reconcile_session(session, turn, stream_id, has_approval, 
 		if errors.is(outcome, "AppServerUnavailable") or errors.is(outcome, "TimeoutError") then
 			bcn.log.warning("Codex recovery attempt %d failed for session %s: %s",
 				attempt, tostring(session.id), errors.message(outcome))
-			if attempt == 2 then
+			if attempt == RECONCILE_ATTEMPTS then
 				return {
 					status = "failed",
 					failure = errors.failure(outcome, true),
@@ -1076,7 +1133,7 @@ function CodexHarness:has_background_job(session, timeout_ms)
 	if connection == nil or connection.server == nil then
 		return false
 	end
-	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
+	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_BACKGROUND_TIMEOUT_MS)
 	local ok, result = pcall(connection.server.request, connection.server, "thread/backgroundTerminals/list", {
 		threadId = session.provider_thread_id,
 	}, budget)
@@ -1085,7 +1142,7 @@ function CodexHarness:has_background_job(session, timeout_ms)
 			tostring(session.id), tostring(result))
 		return true
 	end
-	local data = values.opt(result.data)
+	local data = result.data
 	if not values.is_table(data) then
 		bcn.log.warning("Invalid Codex background-terminal response for session %s", tostring(session.id))
 		return false
@@ -1101,11 +1158,9 @@ function CodexHarness:stop_session(session, timeout_ms)
 	self.connections[session.id] = nil
 	if connection ~= nil then
 		finish_stream(connection.stream)
-		local task = self:close_connection(connection, budget)
-		if task ~= nil then
-			if not task.wait(budget) then
-				bcn.log.warning("Codex session %s cleanup continues in the background", tostring(session.id))
-			end
+		local server = self:close_connection(connection, budget)
+		if server ~= nil and not server:wait_close(budget) then
+			bcn.log.warning("Codex session %s cleanup continues in the background", tostring(session.id))
 		end
 	end
 	self:prune_closing()
@@ -1114,33 +1169,31 @@ end
 
 function CodexHarness:read_quota(timeout_ms)
 	local budget = values.clamp_timeout_ms(timeout_ms, self.startup_timeout_ms)
-	local env = self.api_key ~= nil and { OPENAI_API_KEY = self.api_key } or {}
+	local env = self.api_key ~= nil and { OPENAI_API_KEY = self.api_key } or EMPTY
 	local server = nil
 	local ok, res, observed_at_ms = pcall(function()
 		server = transport.start(
 			self.input.workspace,
 			env,
-			function(packet)
-				return approval.decline(packet)
-			end,
-			function() end,
+			approval.decline,
+			nil,
 			budget,
 			nil
 		)
 		server:initialize(budget)
-		local limits = server:request("account/rateLimits/read", {}, budget)
+		local limits = server:request("account/rateLimits/read", EMPTY, budget)
 		local observed = bcn.now()
 		return limits, observed
 	end)
 	if server ~= nil then
-		pcall(server.aclose, server, self.shutdown_timeout_ms)
+		pcall(server.close, server, self.shutdown_timeout_ms)
 	end
 	if not ok or not values.is_table(res) then
 		return nil
 	end
 	observed_at_ms = observed_at_ms or bcn.now()
 	local buckets = {}
-	local by_id = values.opt(res.rateLimitsByLimitId)
+	local by_id = res.rateLimitsByLimitId
 	if values.is_table(by_id) and next(by_id) ~= nil then
 		for _, bucket in pairs(by_id) do
 			if values.is_table(bucket) then
@@ -1148,17 +1201,18 @@ function CodexHarness:read_quota(timeout_ms)
 			end
 		end
 	else
-		local primary = values.opt(res.rateLimits)
+		local primary = res.rateLimits
 		if values.is_table(primary) then
 			buckets[1] = primary
 		end
 	end
 	local windows = {}
-	for _, bucket in ipairs(buckets) do
+	for i = 1, #buckets do
+		local bucket = buckets[i]
 		local bucket_name = values.opt(bucket.limitName) or values.opt(bucket.normalModelSlug)
-		for _, wkey in ipairs(RATE_LIMIT_WINDOWS) do
-			local win = values.opt(bucket[wkey])
-			if values.is_table(win) and values.is_int(values.opt(win.usedPercent)) then
+		for j = 1, #RATE_LIMIT_WINDOWS do
+			local win = bucket[RATE_LIMIT_WINDOWS[j]]
+			if values.is_table(win) and values.is_int(win.usedPercent) then
 				local resets = values.opt(win.resetsAt)
 				windows[#windows + 1] = {
 					name = bucket_name,
@@ -1178,28 +1232,30 @@ function CodexHarness:read_quota(timeout_ms)
 	}
 end
 
-function CodexHarness:aclose()
-	for _, connection in pairs(self.connections) do
-		finish_stream(connection.stream)
-		self:close_connection(connection, self.shutdown_timeout_ms)
-	end
+function CodexHarness:close()
+	local connections = self.connections
 	self.connections = {}
 	self.sessions = {}
 	self.turns = {}
+	for _, connection in pairs(connections) do
+		finish_stream(connection.stream)
+		self:close_connection(connection, self.shutdown_timeout_ms)
+	end
 	self:prune_closing()
-	if #self.closing == 0 then
+	local closing = self.closing
+	if #closing == 0 then
 		return
 	end
 	local deadline = bcn.monotonic_ms() + self.shutdown_timeout_ms
-	for _, task in ipairs(self.closing) do
+	for i = 1, #closing do
 		local remaining = deadline - bcn.monotonic_ms()
-		if remaining <= 0 or not task.wait(remaining) then
+		if remaining <= 0 or not closing[i]:wait_close(remaining) then
 			bcn.log.warning("Forcing Codex cleanup at the node shutdown deadline")
-			for _, t in ipairs(self.closing) do
-				t.force()
+			for j = 1, #closing do
+				closing[j]:force_kill()
 			end
-			for _, t in ipairs(self.closing) do
-				t.wait(500)
+			for j = 1, #closing do
+				closing[j]:wait_close(FORCE_CLOSE_WAIT_MS)
 			end
 			break
 		end

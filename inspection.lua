@@ -11,6 +11,9 @@ local inspection = {}
 
 local EMPTY = values.EMPTY
 
+local DEFAULT_INSPECT_TIMEOUT_MS <const> = 60000
+local VERSION_ARGS = { "--version" }
+
 local AUTH = {
 	unsupported = "none",
 	notLoggedIn = "signed_out",
@@ -46,12 +49,12 @@ local function mcp_connection(item)
 	return nil
 end
 
-local function run_version(workspace, timeout_ms)
+local function run_version(workspace, budget)
 	local ok, proc = pcall(process.spawn, {
 		command = "codex",
-		args = { "--version" },
+		args = VERSION_ARGS,
 		dir = workspace,
-		env = {},
+		env = EMPTY,
 	})
 	if not ok then
 		return false, nil, errors.message(proc)
@@ -99,46 +102,28 @@ local function run_version(workspace, timeout_ms)
 		exit_done = true
 		wake()
 	end)
-	local timed_out = false
-	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
-	local handle = bcn.timeout(budget, function()
-		if waiting then
-			timed_out = true
-			waiting = false
-			pcall(proc.kill, proc)
-			bcn.wakeup(co)
-		end
-	end)
 	if not (out_done and err_done and exit_done) then
 		waiting = true
-		bcn.wait(co)
+		bcn.sleep(budget, co)
 		waiting = false
 	end
-	handle.cancel()
-	if timed_out then
+	if not (out_done and err_done and exit_done) then
 		pcall(proc.kill, proc)
 		return false, nil, "codex --version timed out"
 	end
-	local stdout = values.strip(table.concat(stdout_parts))
-	local stderr = values.strip(table.concat(stderr_parts))
+	local stdout = bcn.text.trim(table.concat(stdout_parts))
+	local stderr = bcn.text.trim(table.concat(stderr_parts))
 	if exit_code ~= 0 or stdout == "" then
 		return false, nil, stderr ~= "" and stderr or ("codex --version exited (" .. tostring(exit_code) .. ")")
 	end
-	-- the version is the last word; stdout is stripped, so it ends in a non-space
-	local i = #stdout
-	while i > 0 do
-		local b = stdout:byte(i)
-		if b == 32 or (b >= 9 and b <= 13) then
-			break
-		end
-		i = i - 1
-	end
-	local version = i == 0 and stdout or stdout:sub(i + 1)
+	-- the version is the last word; stdout is trimmed and non-empty
+	local last_space = bcn.text.last_space_end(stdout)
+	local version = last_space == nil and stdout or stdout:sub(last_space)
 	return true, version, nil
 end
 
 function inspection.inspect(workspace, timeout_ms)
-	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
+	local budget = values.clamp_timeout_ms(timeout_ms, DEFAULT_INSPECT_TIMEOUT_MS)
 	local ok_ver, version, ver_err = run_version(workspace, budget)
 	if not ok_ver then
 		return {
@@ -160,14 +145,14 @@ function inspection.inspect(workspace, timeout_ms)
 	local ok, err = pcall(function()
 		server = transport.start(
 			workspace,
-			{},
+			EMPTY,
 			function(packet)
 				bcn.log.warning("No session owns Codex inspection request %s", tostring(packet.id))
 				return approval.decline(packet)
 			end,
-			function(packet)
+			function(_, method)
 				if bcn.log.enabled("debug") then
-					bcn.log.debug("Codex inspection notification: %s", tostring(packet.method))
+					bcn.log.debug("Codex inspection notification: %s", tostring(method))
 				end
 			end,
 			budget,
@@ -182,9 +167,12 @@ function inspection.inspect(workspace, timeout_ms)
 			}, budget)
 			for _, item in ipairs(page.data or EMPTY) do
 				if not item.hidden then
-					local efforts = {}
-					for _, opt_item in ipairs(item.supportedReasoningEfforts or EMPTY) do
-						efforts[#efforts + 1] = opt_item.reasoningEffort
+					local raw_efforts = item.supportedReasoningEfforts
+					local efforts = table.create(values.is_table(raw_efforts) and #raw_efforts or 0)
+					if values.is_table(raw_efforts) then
+						for i = 1, #raw_efforts do
+							efforts[i] = raw_efforts[i].reasoningEffort
+						end
 					end
 					models[#models + 1] = {
 						id = item.model,
@@ -207,7 +195,7 @@ function inspection.inspect(workspace, timeout_ms)
 		for _, entry in ipairs(skills_res.data or EMPTY) do
 			for _, skill in ipairs(entry.skills or EMPTY) do
 				if skill.enabled ~= false then
-					local iface = values.opt(skill.interface)
+					local iface = skill.interface
 					local desc = (values.is_table(iface) and values.opt(iface.shortDescription))
 						or values.opt(skill.shortDescription)
 						or values.opt(skill.description)
@@ -239,7 +227,7 @@ function inspection.inspect(workspace, timeout_ms)
 							tools[#tools + 1] = {
 								name = tool.name,
 								description = values.opt(tool.description),
-								input_schema = values.strip_nulls(tool.inputSchema),
+								input_schema = bcn.json.strip_nulls(tool.inputSchema),
 							}
 						end
 					end
@@ -260,7 +248,7 @@ function inspection.inspect(workspace, timeout_ms)
 	end)
 
 	if server ~= nil then
-		server:close(budget)
+		pcall(server.close, server, budget)
 	end
 
 	local err_text = nil
