@@ -50,71 +50,23 @@ local function mcp_connection(item)
 end
 
 local function run_version(workspace, budget)
-	local ok, proc = pcall(process.spawn, {
+	local ok, res = pcall(process.run, {
 		command = "codex",
 		args = VERSION_ARGS,
 		dir = workspace,
 		env = EMPTY,
+		timeout_ms = budget,
 	})
 	if not ok then
-		return false, nil, errors.message(proc)
-	end
-	local stdout_parts, stderr_parts = {}, {}
-	local out_done, err_done, exit_done = false, false, false
-	local exit_code = nil
-	local co = coroutine.running()
-	local waiting = false
-	local function wake()
-		if waiting and out_done and err_done and exit_done then
-			waiting = false
-			bcn.wakeup(co)
+		if errors.io_code(res) == "timeout" then
+			return false, nil, "codex --version timed out"
 		end
+		return false, nil, errors.message(res)
 	end
-	bcn.fork(function()
-		pcall(function()
-			while true do
-				local line = proc:read_line()
-				if line == nil then
-					break
-				end
-				stdout_parts[#stdout_parts + 1] = line
-			end
-		end)
-		out_done = true
-		wake()
-	end)
-	bcn.fork(function()
-		pcall(function()
-			while true do
-				local line = proc:read_error_line()
-				if line == nil then
-					break
-				end
-				stderr_parts[#stderr_parts + 1] = line
-			end
-		end)
-		err_done = true
-		wake()
-	end)
-	bcn.fork(function()
-		local wok, code = pcall(proc.wait, proc)
-		exit_code = wok and code or -1
-		exit_done = true
-		wake()
-	end)
-	if not (out_done and err_done and exit_done) then
-		waiting = true
-		bcn.sleep(budget, co)
-		waiting = false
-	end
-	if not (out_done and err_done and exit_done) then
-		pcall(proc.kill, proc)
-		return false, nil, "codex --version timed out"
-	end
-	local stdout = bcn.text.trim(table.concat(stdout_parts))
-	local stderr = bcn.text.trim(table.concat(stderr_parts))
-	if exit_code ~= 0 or stdout == "" then
-		return false, nil, stderr ~= "" and stderr or ("codex --version exited (" .. tostring(exit_code) .. ")")
+	local stdout = bcn.text.trim(res.stdout or "")
+	local stderr = bcn.text.trim(res.stderr or "")
+	if res.code ~= 0 or stdout == "" then
+		return false, nil, stderr ~= "" and stderr or ("codex --version exited (" .. tostring(res.code) .. ")")
 	end
 	-- the version is the last word; stdout is trimmed and non-empty
 	local last_space = bcn.text.last_space_end(stdout)
