@@ -7,11 +7,14 @@ local approval = {}
 
 local EMPTY = values.EMPTY
 
-local COMMAND = "item/commandExecution/requestApproval"
-local FILE = "item/fileChange/requestApproval"
-local ELICITATION = "mcpServer/elicitation/request"
-local PERMISSIONS = "item/permissions/requestApproval"
-local USER_INPUT = "item/tool/requestUserInput"
+local COMMAND <const> = "item/commandExecution/requestApproval"
+local FILE <const> = "item/fileChange/requestApproval"
+local ELICITATION <const> = "mcpServer/elicitation/request"
+local PERMISSIONS <const> = "item/permissions/requestApproval"
+local USER_INPUT <const> = "item/tool/requestUserInput"
+local MCP_APPROVAL_PREFIX <const> = "mcp_tool_call_approval_"
+local MCP_DECLINE_SENTINEL <const> = "__codex_mcp_decline__"
+local JSONRPC_METHOD_NOT_FOUND <const> = -32601
 
 local EXTRA_SCOPES = { "session", "always" }
 
@@ -42,11 +45,11 @@ function approval.decline(packet)
 		return { permissions = {} }
 	elseif method == USER_INPUT then
 		local answers = {}
-		local questions = values.opt(params.questions)
+		local questions = params.questions
 		if values.is_table(questions) then
 			for _, question in ipairs(questions) do
-				if values.is_table(question) and values.starts_with(question.id, "mcp_tool_call_approval_") then
-					answers[question.id] = { answers = { "__codex_mcp_decline__" } }
+				if values.is_table(question) and values.starts_with(question.id, MCP_APPROVAL_PREFIX) then
+					answers[question.id] = { answers = { MCP_DECLINE_SENTINEL } }
 				end
 			end
 		end
@@ -54,7 +57,7 @@ function approval.decline(packet)
 	elseif method == ELICITATION then
 		return { action = "decline", content = bcn.json.null }
 	end
-	error(errors.app_server("Unsupported Codex server request: " .. tostring(method), "execution", -32601), 0)
+	error(errors.app_server("Unsupported Codex server request: " .. tostring(method), "execution", JSONRPC_METHOD_NOT_FOUND), 0)
 end
 
 function approval.interact(packet, session_id, turn_id, agent_address, timeout_ms)
@@ -66,9 +69,9 @@ function approval.interact(packet, session_id, turn_id, agent_address, timeout_m
 
 	if method == COMMAND or method == FILE then
 		action = method == COMMAND and "command_execution" or "file_change"
-		local decisions = values.opt(params.availableDecisions)
+		local decisions = params.availableDecisions
 		if not values.is_table(decisions) then
-			decisions = {}
+			decisions = EMPTY
 		end
 		if method == FILE or contains(decisions, "acceptForSession") then
 			scopes[#scopes + 1] = "session"
@@ -94,11 +97,11 @@ function approval.interact(packet, session_id, turn_id, agent_address, timeout_m
 		action = "permissions"
 		scopes[#scopes + 1] = "session"
 	elseif method == USER_INPUT then
-		local questions = values.opt(params.questions)
+		local questions = params.questions
 		local valid = values.is_table(questions) and #questions > 0
 		if valid then
 			for _, question in ipairs(questions) do
-				if not (values.is_table(question) and values.starts_with(question.id, "mcp_tool_call_approval_")) then
+				if not (values.is_table(question) and values.starts_with(question.id, MCP_APPROVAL_PREFIX)) then
 					valid = false
 					break
 				end
@@ -110,7 +113,7 @@ function approval.interact(packet, session_id, turn_id, agent_address, timeout_m
 		end
 		action = "mcp_tool_approval"
 		local labels = {}
-		local options = values.opt(questions[1].options)
+		local options = questions[1].options
 		if values.is_table(options) then
 			for _, opt_item in ipairs(options) do
 				if values.is_table(opt_item) and values.is_string(opt_item.label) then
@@ -124,13 +127,13 @@ function approval.interact(packet, session_id, turn_id, agent_address, timeout_m
 			end
 		end
 	elseif method == ELICITATION then
-		local metadata = values.opt(params._meta)
+		local metadata = params._meta
 		if not values.is_table(metadata) or metadata.codex_approval_kind ~= "mcp_tool_call" then
 			bcn.log.warning("Unsupported Codex elicitation request: %s", tostring(packet.id))
 			return approval.decline(packet)
 		end
 		action = "mcp_tool_approval"
-		local persist = values.opt(metadata.persist)
+		local persist = metadata.persist
 		if values.is_table(persist) then
 			for _, scope in ipairs(EXTRA_SCOPES) do
 				if contains(persist, scope) then
@@ -148,7 +151,7 @@ function approval.interact(packet, session_id, turn_id, agent_address, timeout_m
 		session_id = session_id,
 		turn_id = turn_id,
 		action = action,
-		details = values.strip_nulls(params) or {},
+		details = bcn.json.strip_nulls(params) or {},
 		allowed_scopes = bcn.json.array(scopes),
 		created_at_ms = values.opt(params.startedAtMs),
 	}

@@ -1,0 +1,6 @@
+{
+  "plugin.description": "使用 OpenAI Codex CLI 作为智能体运行时。",
+  "options.model.description": "传给 Codex 的模型标识（可选；留空则使用 Codex 默认模型）。",
+  "options.effort.description": "传给 Codex 的推理强度档位（可选）。",
+  "options.api_key.description": "传给 Codex 作为 OPENAI_API_KEY 的 OpenAI API Key；也可用 api_key_env 指定存放密钥的环境变量名。"
+}
