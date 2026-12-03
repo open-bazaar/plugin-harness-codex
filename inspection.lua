@@ -50,6 +50,9 @@ local function mcp_connection(item)
 end
 
 local function run_version(workspace, budget)
+	if budget <= 0 then
+		return false, nil, "codex --version timed out"
+	end
 	local ok, res = pcall(process.run, {
 		command = "codex",
 		args = VERSION_ARGS,
@@ -63,8 +66,8 @@ local function run_version(workspace, budget)
 		end
 		return false, nil, errors.message(res)
 	end
-	local stdout = bcn.text.trim(res.stdout or "")
-	local stderr = bcn.text.trim(res.stderr or "")
+	local stdout = bcn.text.trim(res.stdout)
+	local stderr = bcn.text.trim(res.stderr)
 	if res.code ~= 0 or stdout == "" then
 		return false, nil, stderr ~= "" and stderr or ("codex --version exited (" .. tostring(res.code) .. ")")
 	end
