@@ -1,5 +1,5 @@
--- Publish native Codex JSON-RPC protocol traffic independently of turn output
--- consumption.
+-- Publish native Codex JSON-RPC protocol traffic through bcn.events, independently of
+-- turn output consumption, for whoever follows it.
 local bcn = require "bcn"
 local values = require "values"
 
@@ -16,7 +16,7 @@ local EVENT_NAMES = {
 	received = "harness.source.received",
 }
 
--- bcn.audit.publish encodes context and payload before returning, so these scratch
+-- bcn.events.publish encodes context and payload before returning, so these scratch
 -- tables are refilled for every packet instead of allocating new ones.
 local scratch_ctx = {}
 local scratch_payload = { provider = PROVIDER }
@@ -46,6 +46,9 @@ function source.new(context)
 end
 
 function SourceAudit:stderr(data)
+	if not bcn.events.subscribed(EVENT_STDERR) then
+		return
+	end
 	local ctx = fill_ctx(self.context)
 	ctx.turn_id = self.turn_id
 	local payload = scratch_payload
@@ -55,14 +58,18 @@ function SourceAudit:stderr(data)
 	payload.data = data
 	payload.occurred_at_ms = nil
 	payload.monotonic_ns = nil
-	bcn.audit.publish(EVENT_STDERR, ctx, payload)
+	bcn.events.publish(EVENT_STDERR, ctx, payload)
 	payload.data = nil
 end
 
 function SourceAudit:publish(data, direction, packet, known_id, known_method, known_params)
+	self.sequence = self.sequence + 1
+	-- every packet would be one event; when nobody follows them, build none
+	if not bcn.events.subscribed(EVENT_NAMES[direction]) then
+		return
+	end
 	local occurred_at_ms = bcn.now()
 	local observed = bcn.monotonic_ns()
-	self.sequence = self.sequence + 1
 	local ctx = self.context
 	if type(packet) == "table" then
 		local params = known_params or (values.is_table(packet.params) and packet.params or EMPTY)
@@ -132,12 +139,12 @@ function SourceAudit:publish(data, direction, packet, known_id, known_method, kn
 	payload.data = data
 	payload.occurred_at_ms = occurred_at_ms
 	payload.monotonic_ns = observed
-	bcn.audit.publish(EVENT_NAMES[direction], ctx, payload, occurred_at_ms)
+	bcn.events.publish(EVENT_NAMES[direction], ctx, payload, occurred_at_ms)
 	payload.data = nil
 end
 
 function SourceAudit:closed(returncode)
-	bcn.audit.publish(EVENT_CLOSED, self.context, {
+	bcn.events.publish(EVENT_CLOSED, self.context, {
 		source_id = self.id,
 		sequence = self.sequence,
 		returncode = returncode,
