@@ -27,7 +27,7 @@
   "background_hint": "as the foreground command in a persistent tool terminal, without a trailing `&`. Keep that terminal running after this turn.",
   "prepare_script": "tests/prepare-e2e.sh",
   "verify_source_audit": true,
-  "verify_model_updated": "codex",
+  "verify_model_updated": true,
   "command_detail_mode": "exit_and_cwd",
   "verify_mcp_detail": true
 }
