@@ -20,14 +20,8 @@ permissions:
   contents: write
 
 jobs:
-  ci:
-    uses: ./.github/workflows/ci.yml
-    secrets: inherit
-    with:
-      ref: ${{ github.sha }}
-
+  # The tagged commit is already on main, where ci.yml ran the full suite.
   release:
-    needs: ci
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
