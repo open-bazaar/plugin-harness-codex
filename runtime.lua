@@ -1153,13 +1153,15 @@ function CodexHarness:stop_session(session, timeout_ms)
 end
 
 function CodexHarness:read_quota(timeout_ms)
+	if self.api_key ~= nil then
+		return nil
+	end
 	local budget = values.clamp_timeout_ms(timeout_ms, self.startup_timeout_ms)
-	local env = self.api_key ~= nil and { OPENAI_API_KEY = self.api_key } or EMPTY
 	local server = nil
 	local ok, res, observed_at_ms = pcall(function()
 		server = transport.start(
 			self.input.workspace,
-			env,
+			EMPTY,
 			approval.decline,
 			nil,
 			budget,
