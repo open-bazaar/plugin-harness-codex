@@ -1,5 +1,5 @@
 name = "codex"
-version = "0.5.0-alpha.2"
+version = "0.5.0-alpha.3"
 kind = "harness"
 main = "main.lua"
 description = "OpenAI Codex CLI as an agent's harness."
