@@ -168,7 +168,7 @@ local function build_tool_detail(item, name)
 			cwd = item.cwd,
 			exit_code = values.opt(item.exitCode),
 			output = values.opt(item.aggregatedOutput),
-			actions = bcn.json.array(actions),
+			actions = #actions > 0 and bcn.json.array(actions) or nil,
 		}
 	elseif itype == "mcpToolCall" then
 		local res_text = nil
